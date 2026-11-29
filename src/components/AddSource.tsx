@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { addLog, addSource, addSources, createSource } from '../state/store';
 import { useStore } from '../state/useStore';
-import type { DesktopSource, ScanResult, Source, SourceKind } from '../types';
+import type { DesktopSource, EncoderProbe, ScanResult, Source, SourceKind } from '../types';
 
 type Kinds = SourceKind | 'folder';
 
@@ -15,9 +15,16 @@ const KINDS: { kind: Kinds; label: string; hint: string }[] = [
   { kind: 'text', label: 'Texto / cintillo', hint: 'Titulares y lower thirds' },
   { kind: 'color', label: 'Color sólido', hint: 'Fondos y cortinas' },
   { kind: 'mjpeg', label: 'Secuencia IP (MJPEG)', hint: 'Cámaras IP por HTTP' },
+  { kind: 'stream', label: 'Señal profesional', hint: 'RTSP, SRT, RTMP, HLS, NDI o SDI' },
 ];
 
 const baseName = (path: string) => path.split(/[\\/]/).pop() || path;
+
+const streamBaseName = (url: string) => {
+  const clean = url.trim().replace(/^[a-z0-9+.-]+:\/\//i, '').replace(/\?.*$/, '');
+  const host = clean.split('/')[0];
+  return host || 'Señal';
+};
 
 export function AddSourceModal({ onClose }: { onClose: () => void }) {
   const state = useStore();
@@ -28,6 +35,8 @@ export function AddSourceModal({ onClose }: { onClose: () => void }) {
   const [loading, setLoading] = useState(false);
   const [folder, setFolder] = useState<ScanResult | null>(null);
   const [mode, setMode] = useState<'playlist' | 'separate'>('playlist');
+  const [probe, setProbe] = useState<EncoderProbe | null>(null);
+  const [streamFormat, setStreamFormat] = useState<NonNullable<Source['streamFormat']>>('auto');
 
   useEffect(() => {
     navigator.mediaDevices
@@ -35,6 +44,14 @@ export function AddSourceModal({ onClose }: { onClose: () => void }) {
       .then((list) => setDevices(list.filter((device) => device.kind === 'videoinput')))
       .catch(() => setDevices([]));
   }, []);
+
+  useEffect(() => {
+    if (kind !== 'stream') return;
+    window.atelier.encoder
+      .probe()
+      .then(setProbe)
+      .catch(() => setProbe(null));
+  }, [kind]);
 
   useEffect(() => {
     if (kind !== 'display') return;
@@ -256,11 +273,74 @@ export function AddSourceModal({ onClose }: { onClose: () => void }) {
                   Cancelar
                 </button>
               </div>
-              <p className="hint">Para cámaras IP que publican MJPEG por HTTP. Para RTSP/SRT usa un puente con ffmpeg.</p>
+              <p className="hint">Para cámaras IP que publican MJPEG por HTTP. Para RTSP, SRT o NDI usá «Señal profesional».</p>
             </div>
           )}
 
-          {kind && kind !== 'camera' && kind !== 'display' && kind !== 'mjpeg' && kind !== 'folder' && (
+          {kind === 'stream' && (
+            <div className="form-stack">
+              <label className="field">
+                <span>Dirección de la señal</span>
+                <input
+                  type="text"
+                  autoFocus
+                  placeholder="rtsp://192.168.0.20:554/stream1"
+                  value={url}
+                  onChange={(event) => setUrl(event.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span>Formato</span>
+                <select
+                  value={streamFormat}
+                  onChange={(event) => setStreamFormat(event.target.value as NonNullable<Source['streamFormat']>)}>
+                  <option value="auto">Detectar automáticamente</option>
+                  <option value="rtsp">RTSP (cámaras IP)</option>
+                  <option value="srt">SRT (enlace de contribución)</option>
+                  <option value="http">HTTP / HLS</option>
+                  <option value="rtmp">RTMP</option>
+                  <option value="udp">UDP / MPEG-TS</option>
+                  <option value="ndi" disabled={!!probe && !probe.ndi}>
+                    NDI {probe && !probe.ndi ? '(no disponible en este ffmpeg)' : ''}
+                  </option>
+                  <option value="decklink" disabled={!!probe && !probe.decklink}>
+                    SDI/HDMI DeckLink {probe && !probe.decklink ? '(no disponible)' : ''}
+                  </option>
+                </select>
+              </label>
+              <p className="hint">
+                ATELIER decodifica la señal con ffmpeg y la entrega al motor como H.264: cámaras IP, enlaces SRT, HLS o equipos NDI.
+              </p>
+              {probe && !probe.ndi && (
+                <p className="hint">
+                  El ffmpeg instalado no trae NDI ni DeckLink. RTSP, SRT, RTMP, HTTP y UDP funcionan sin nada extra.
+                </p>
+              )}
+              <div className="row-actions">
+                <button
+                  className="btn btn-primary"
+                  disabled={!url.trim()}
+                  onClick={() =>
+                    finish(
+                      createSource('stream', {
+                        name: streamBaseName(url),
+                        url: url.trim(),
+                        streamFormat,
+                        fit: 'contain',
+                      }),
+                    )
+                  }
+                >
+                  Agregar señal
+                </button>
+                <button className="btn btn-ghost" onClick={() => setKind(null)}>
+                  Volver
+                </button>
+              </div>
+            </div>
+          )}
+
+          {kind && kind !== 'camera' && kind !== 'display' && kind !== 'mjpeg' && kind !== 'stream' && kind !== 'folder' && (
             <div className="row-actions">
               <button className="btn btn-small" onClick={() => pickFile(kind as SourceKind)}>
                 Elegir archivo…

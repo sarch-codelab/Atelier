@@ -58,6 +58,16 @@ declare global {
         append: (entry: { type: string; detail?: string }) => Promise<{ ok: boolean; path?: string; error?: string }>;
         path: () => Promise<string>;
       };
+      stream: {
+        start: (opts: { url: string; format?: string }) => Promise<{
+          ok: boolean;
+          id?: string;
+          url?: string;
+          error?: string;
+        }>;
+        stop: (id: string) => Promise<{ ok: boolean }>;
+        smokeCount?: () => Promise<number>;
+      };
       system: {
         info: () => Promise<SystemInfo>;
         stats: () => Promise<SystemStats>;

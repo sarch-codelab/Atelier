@@ -7,6 +7,7 @@ export type SourceKind =
   | 'text'
   | 'color'
   | 'mjpeg'
+  | 'stream'
   | 'playlist';
 
 export type TransitionType = 'cut' | 'fade' | 'slide' | 'wipe';
@@ -37,6 +38,8 @@ export interface Source {
   deviceId?: string;
   /** URL de una secuencia MJPEG (camaras IP). */
   url?: string;
+  /** Formato de entrada para senales profesionales (RTSP, SRT, NDI...). */
+  streamFormat?: 'auto' | 'rtsp' | 'srt' | 'http' | 'rtmp' | 'udp' | 'ndi' | 'decklink';
   /** Lista de archivos que se reproducen en secuencia (carpetas importadas). */
   playlist?: string[];
   text?: string;
@@ -174,6 +177,12 @@ export interface EncoderProbe {
   error: string | null;
   /** Encoders H.264 que ofrece este ffmpeg. */
   encoders: string[];
+  /** Protocolos de red disponibles (rtsp, srt, rtmp, http...). */
+  protocols: string[];
+  /** Este ffmpeg trae entrada NDI. */
+  ndi: boolean;
+  /** Este ffmpeg trae entrada DeckLink (SDI/HDMI profesional). */
+  decklink: boolean;
 }
 
 export interface DesktopSource {

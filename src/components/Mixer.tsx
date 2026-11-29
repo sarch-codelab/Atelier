@@ -12,7 +12,7 @@ function Meter({ level }: { level: number }) {
   );
 }
 
-const AUDIO_KINDS = ['camera', 'display', 'media', 'audio'];
+const AUDIO_KINDS = ['camera', 'display', 'media', 'audio', 'playlist', 'stream'];
 
 export function Mixer() {
   const state = useStore();

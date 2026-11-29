@@ -26,6 +26,7 @@ function sourceKey(source: Source): string {
     source.src || '',
     source.deviceId || '',
     source.url || '',
+    source.streamFormat || '',
     source.playlist ? `${source.playlist.length}:${source.playlist[0] || ''}` : '',
   ].join('|');
 }
@@ -36,7 +37,7 @@ function drawable(el: HTMLVideoElement | HTMLImageElement | undefined) {
   return el.complete && el.naturalWidth > 0;
 }
 
-const VISUAL_KINDS: SourceKind[] = ['media', 'playlist', 'image', 'camera', 'display', 'mjpeg'];
+const VISUAL_KINDS: SourceKind[] = ['media', 'playlist', 'image', 'camera', 'display', 'mjpeg', 'stream'];
 
 /** Limitador de picos: umbral fijo, ratio alto y ataque rapido. */
 function applyLimiter(node: DynamicsCompressorNode, enabled: boolean) {
@@ -279,7 +280,7 @@ class StudioEngine {
 
   /** Fuentes ocultas con decodificador de video no se cargan (ahorra CPU y RAM). */
   private wantsDecoding(source: Source): boolean {
-    const visual = ['media', 'playlist', 'image', 'camera', 'display', 'mjpeg'];
+    const visual = ['media', 'playlist', 'image', 'camera', 'display', 'mjpeg', 'stream'];
     return source.visible || !visual.includes(source.kind);
   }
 
@@ -530,6 +531,38 @@ class StudioEngine {
         handle.destroy = () => {
           img.src = '';
         };
+        return handle;
+      }
+
+      case 'stream': {
+        const started = await window.atelier.stream.start({
+          url: source.url || '',
+          format: source.streamFormat || 'auto',
+        });
+        if (!started.ok || !started.url) {
+          handle.error = started.error || 'No se pudo abrir la señal';
+          return handle;
+        }
+        const liveId = started.id;
+        const video = document.createElement('video');
+        video.crossOrigin = 'anonymous';
+        video.src = started.url;
+        video.autoplay = true;
+        video.muted = false;
+        video.playsInline = true;
+        video.preload = 'auto';
+        await this.waitForElement(video, 8000);
+        await video.play().catch(() => {});
+        handle.video = video;
+        if (!drawable(video)) handle.error = 'La señal no entrega imagen';
+        handle.destroy = () => {
+          video.pause();
+          video.removeAttribute('src');
+          video.load();
+          handle.gain?.disconnect();
+          if (liveId) void window.atelier.stream.stop(liveId);
+        };
+        this.attachElementAudio(handle, video);
         return handle;
       }
 

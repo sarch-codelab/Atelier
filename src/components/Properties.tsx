@@ -81,7 +81,7 @@ export function Properties() {
   const set = (patch: Partial<Source>) => updateSource(scene.id, source.id, patch);
   const setT = (patch: Partial<Source['transform']>) => updateTransform(scene.id, source.id, patch);
   const hasFile = ['media', 'audio', 'image'].includes(source.kind);
-  const hasFit = ['camera', 'display', 'media', 'image', 'mjpeg', 'playlist'].includes(source.kind);
+  const hasFit = ['camera', 'display', 'media', 'image', 'mjpeg', 'stream', 'playlist'].includes(source.kind);
   const playlistPos = source.kind === 'playlist' ? engine.playlistState(source.id) : null;
   const playlistFiles = source.playlist || [];
 
@@ -140,6 +140,39 @@ export function Properties() {
             onChange={(event) => set({ url: event.target.value })}
           />
         </label>
+      )}
+
+      {source.kind === 'stream' && (
+        <>
+          <label className="field">
+            <span>Dirección de la señal</span>
+            <input
+              type="text"
+              placeholder="rtsp://192.168.0.20:554/cam1"
+              value={source.url || ''}
+              onChange={(event) => set({ url: event.target.value })}
+            />
+          </label>
+          <label className="field">
+            <span>Formato de entrada</span>
+            <select
+              value={source.streamFormat || 'auto'}
+              onChange={(event) => set({ streamFormat: event.target.value as Source['streamFormat'] })}
+            >
+              <option value="auto">Detectar automáticamente</option>
+              <option value="rtsp">RTSP (cámaras IP)</option>
+              <option value="srt">SRT (enlace de contribución)</option>
+              <option value="http">HTTP / HLS</option>
+              <option value="rtmp">RTMP</option>
+              <option value="udp">UDP / MPEG-TS</option>
+              <option value="ndi">NDI</option>
+              <option value="decklink">SDI/HDMI DeckLink</option>
+            </select>
+          </label>
+          <p className="hint">
+            La señal se recodifica a H.264 para el motor; al cambiar la dirección la fuente se reconecta sola.
+          </p>
+        </>
       )}
 
       {(source.kind === 'media' || source.kind === 'audio' || source.kind === 'playlist') && (

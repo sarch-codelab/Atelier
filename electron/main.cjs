@@ -13,6 +13,7 @@ const {
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
+const http = require('node:http');
 const { spawn, execFile, execFileSync } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 
@@ -94,12 +95,25 @@ function probeFfmpeg() {
       const match = line.match(/\s(h264_[a-z0-9_]+|libx264)\s/);
       if (match) found.add(match[1]);
     }
+    const protocolsOut = await run(['-hide_banner', '-protocols']);
+    const protocols = new Set();
+    for (const line of protocolsOut.stdout.split('\n')) {
+      const match = line.match(/^\s{2}([a-z0-9_]+)\s*$/i);
+      if (match) protocols.add(match[1].toLowerCase());
+    }
+    const formatsOut = await run(['-hide_banner', '-formats']);
+    const devicesOut = await run(['-hide_banner', '-devices']);
+    const hasNdi = /libndi/i.test(formatsOut.stdout) || /libndi/i.test(devicesOut.stdout);
+    const hasDecklink = /decklink/i.test(formatsOut.stdout) || /decklink/i.test(devicesOut.stdout);
     probeCache = {
       available: true,
       path: bin,
       version: version.stdout.split('\n')[0].slice(0, 160),
       error: null,
       encoders: H264_ENCODERS.filter((name) => found.has(name)),
+      protocols: [...protocols],
+      ndi: hasNdi,
+      decklink: hasDecklink,
     };
     return probeCache;
   })();
@@ -130,6 +144,198 @@ function videoEncodeArgs(encoder, bitrateKbps) {
 }
 
 const encoders = new Map();
+const liveInputs = new Map();
+
+/* ------------------------------------------------------------------ */
+/* senales profesionales: RTSP, SRT, HTTP, RTMP, UDP, NDI, DeckLink   */
+/* ------------------------------------------------------------------ */
+
+function liveInputArgs(url, format, probe) {
+  const scheme = (String(url).match(/^([a-z0-9+.-]+):/i) || [])[1]?.toLowerCase() || '';
+  const kind = format && format !== 'auto' ? format : scheme;
+  if (kind === 'ndi') {
+    if (!probe.ndi) {
+      return { error: 'Este ffmpeg no incluye NDI. Se necesita un build con libndi o un puente NDI a SRT.' };
+    }
+    return { args: ['-f', 'libndi_newtek'] };
+  }
+  if (kind === 'decklink') {
+    if (!probe.decklink) {
+      return { error: 'Este ffmpeg no incluye DeckLink. Se necesita un build con Blackmagic DeckLink SDK.' };
+    }
+    return { args: ['-f', 'decklink'] };
+  }
+  if (kind === 'rtsp') return { args: ['-rtsp_transport', 'tcp'] };
+  return { args: [] };
+}
+
+function buildLiveArgs(url, format, probe) {
+  const input = liveInputArgs(url, format, probe);
+  if (input.error) return input;
+  return {
+    args: [
+      '-hide_banner',
+      '-loglevel',
+      'warning',
+      '-nostdin',
+      '-fflags',
+      'nobuffer',
+      '-analyzeduration',
+      '2000000',
+      '-probesize',
+      '2000000',
+      '-rw_timeout',
+      '15000000',
+      '-re',
+      ...input.args,
+      '-i',
+      url,
+      '-map',
+      '0:v:0',
+      '-map',
+      '0:a:0?',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'ultrafast',
+      '-tune',
+      'zerolatency',
+      '-pix_fmt',
+      'yuv420p',
+      '-g',
+      '48',
+      '-b:v',
+      '3000k',
+      '-maxrate',
+      '3000k',
+      '-bufsize',
+      '6000k',
+      '-vf',
+      'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '128k',
+      '-ar',
+      '48000',
+      '-ac',
+      '2',
+      '-movflags',
+      '+frag_keyframe+empty_moov+default_base_moof',
+      '-f',
+      'mp4',
+      'pipe:1',
+    ],
+  };
+}
+
+function stopLiveInput(id) {
+  const entry = liveInputs.get(id);
+  if (!entry) return false;
+  liveInputs.delete(id);
+  try {
+    entry.server.close();
+  } catch {
+    /* ya cerrado */
+  }
+  try {
+    entry.proc.kill();
+  } catch {
+    /* ya termino */
+  }
+  return true;
+}
+
+ipcMain.handle('stream:start', async (_event, opts = {}) => {
+  const probe = await probeFfmpeg();
+  const url = String(opts.url || '').trim();
+  if (!url) return { ok: false, error: 'Falta la dirección de la señal' };
+  const built = buildLiveArgs(url, opts.format || 'auto', probe);
+  if (built.error) return { ok: false, error: built.error };
+
+  let proc;
+  try {
+    proc = spawn(ffmpegBin(), built.args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+
+  const id = `live-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const entry = { id, proc, server: null, stderr: [] };
+  proc.stderr.on('data', (buf) => {
+    const text = String(buf).trim();
+    if (!text) return;
+    entry.stderr.push(text);
+    if (entry.stderr.length > 20) entry.stderr.shift();
+  });
+
+  const server = http.createServer((req, res) => {
+    if (req.url && !req.url.startsWith('/stream')) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'video/mp4',
+      'Cache-Control': 'no-store',
+      'Access-Control-Allow-Origin': '*',
+    });
+    if (proc.exitCode !== null || proc.killed) {
+      res.end();
+      return;
+    }
+    proc.stdout.pipe(res);
+    req.on('close', () => {
+      try {
+        proc.stdout.unpipe(res);
+      } catch {
+        /* ya desenganchado */
+      }
+      res.end();
+    });
+  });
+  entry.server = server;
+
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+  } catch (err) {
+    try {
+      proc.kill();
+    } catch {
+      /* ignore */
+    }
+    return { ok: false, error: `No se pudo abrir el puerto local: ${String(err)}` };
+  }
+
+  liveInputs.set(id, entry);
+  const port = server.address().port;
+
+  // Si ffmpeg no puede abrir la fuente, se avisa en vez de dejar un video mudo.
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  if (proc.exitCode !== null) {
+    const detail = entry.stderr.join(' ').slice(-240);
+    stopLiveInput(id);
+    return { ok: false, error: detail || 'La señal no se pudo abrir' };
+  }
+
+  proc.on('close', () => {
+    try {
+      server.close();
+    } catch {
+      /* ignore */
+    }
+    liveInputs.delete(id);
+  });
+
+  return { ok: true, id, url: `http://127.0.0.1:${port}/stream.mp4` };
+});
+
+ipcMain.handle('stream:stop', async (_event, id) => ({ ok: stopLiveInput(String(id || '')) }));
+
+ipcMain.handle('stream:count', async () => liveInputs.size);
 
 function buildEncoderArgs(opts) {
   const inputFormat = opts.inputFormat === 'matroska' ? 'matroska' : 'webm';
@@ -594,7 +800,7 @@ function createWindow() {
           const step = (label) => console.log('[probe] ' + label);
           const api = window.__atelierSmoke || null;
           step(api ? 'api' : 'sin api');
-          const ads = { scanned: -1, playlist: false, onAir: false, painted: 0, cleared: null, brokenStart: null, brokenRecovered: null, brokenSeconds: null, sceneChangeOnAir: null, sceneChangeClean: null, streamStart: null, streamRetrying: null, streamStopped: null };
+          const ads = { scanned: -1, playlist: false, onAir: false, painted: 0, cleared: null, brokenStart: null, brokenRecovered: null, brokenSeconds: null, sceneChangeOnAir: null, sceneChangeClean: null, streamStart: null, streamRetrying: null, streamStopped: null, streamBridge: null, streamBridgeStopped: null };
           if (api) {
             // Higiene: quita fuentes de pruebas anteriores que hayan quedado guardadas.
             for (const scene of api.getState().scenes) {
@@ -692,6 +898,42 @@ function createWindow() {
             step('stream-wait');
             api.engine.cancelStreamRetry();
             api.setStream({ url: '', key: '' });
+
+            // Senal profesional: ffmpeg decodifica y sirve fMP4 local que el motor dibuja.
+            const livePath = ${JSON.stringify(path.join(fixtureDir, 'programa.mp4'))};
+            const greenCount = () => {
+              const canvas = document.querySelector('.monitor-program canvas');
+              if (!canvas) return 0;
+              const ctx = canvas.getContext('2d');
+              if (!ctx) return 0;
+              const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+              let hits = 0;
+              for (let i = 0; i < data.length; i += 400) {
+                if (data[i + 1] > 90 && data[i + 1] > data[i] + 30 && data[i + 1] > data[i + 2] + 30) hits++;
+              }
+              return hits;
+            };
+            const greenBefore = greenCount();
+            const streamSource = api.createSource('stream', {
+              name: 'SMOKE-STREAM',
+              url: livePath,
+              streamFormat: 'auto',
+              fit: 'contain',
+            });
+            api.addSource(sceneId, streamSource);
+            const liveAt = Date.now();
+            let greenAfter = greenBefore;
+            while (Date.now() - liveAt < 10000) {
+              await new Promise((resolve) => setTimeout(resolve, 500));
+              greenAfter = greenCount();
+              if (greenAfter > greenBefore + 40) break;
+            }
+            ads.streamBridge = greenAfter > greenBefore + 40;
+            step('stream-bridge');
+            api.removeSource(sceneId, streamSource.id);
+            await new Promise((resolve) => setTimeout(resolve, 1200));
+            ads.streamBridgeStopped = (await window.atelier.stream.smokeCount()) === 0;
+            step('stream-cleaned');
 
             api.removeSource(sceneId, playlist.id);
             api.setAds(original);
@@ -858,6 +1100,7 @@ app.whenReady().then(async () => {
 });
 
 app.on('window-all-closed', () => {
+  for (const id of [...liveInputs.keys()]) stopLiveInput(id);
   for (const session of encoders.values()) {
     try {
       session.proc.kill();

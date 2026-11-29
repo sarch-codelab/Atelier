@@ -33,7 +33,7 @@ No es otro OBS. Está pensada para el operador de aire de una televisora: interf
 - Escenas ilimitadas y **modo estudio** con programa (PGM) y previsualización (PVW).
 - Transiciones de corte, fundido, deslizar y barrido, con duración configurable.
 - Capas con posición, tamaño, opacidad y rotación; se mueven directamente sobre el monitor de programa.
-- Nueve tipos de fuente: cámara, pantalla/ventana, video, audio, imagen, texto/cintillo, color sólido, secuencia IP MJPEG y lista de reproducción.
+- Diez tipos de fuente: cámara o capturadora, pantalla/ventana, video, audio, imagen, texto/cintillo, color sólido, secuencia IP MJPEG, lista de reproducción y señal profesional.
 - Multivista vivo con programa, previsualización y todas las fuentes de la escena.
 
 ### Publicidad automática
@@ -49,6 +49,13 @@ No es otro OBS. Está pensada para el operador de aire de una televisora: interf
 - Importación de **carpetas completas** en dos modos: lista de reproducción (un solo decodificador, recomendado para equipos antiguos) o fuentes individuales ocultas.
 - Avance y salto manual dentro de la lista.
 - Parrilla con bloques y duración que avanza automáticamente.
+
+### Señales profesionales
+
+- **RTSP, SRT, RTMP, HLS/HTTP y UDP/MPEG-TS** mediante ffmpeg: cámaras IP, enlaces de contribución y receptores de decodificadores.
+- La señal se decodifica y recodifica a H.264 dentro de la app y entra al motor como una fuente más, con audio, ajuste y recorte.
+- **NDI y SDI/HDMI por DeckLink** se habilitan solos si el ffmpeg configurado trae esas entradas; la app detecta el soporte y avisa cuando falta.
+- Las capturadoras HDMI/USB ya entran por **Cámara**, sin configuración adicional.
 
 ### Audio
 
@@ -105,11 +112,11 @@ El resultado queda en `release/ATELIER-<versión>-portable.exe`. Es un único ar
 
 - Windows 10 u 11 de 64 bits.
 - 4 GB de RAM para 480p; 8 GB para 720p o más.
-- ffmpeg: se usa el binario incluido con la aplicación. Si se desea uno del sistema, se puede definir `ATELIER_FFMPEG` con la ruta al ejecutable.
+- ffmpeg: se usa el binario incluido con la aplicación. Si se desea uno del sistema, se puede definir `ATELIER_FFMPEG` con la ruta al ejecutable. Para NDI o DeckLink hace falta uno compilado con esas entradas; RTSP, SRT, RTMP, HLS y UDP funcionan con el binario estándar.
 
 ## Uso rápido
 
-1. **Escenas → + Fuente → Carpeta completa** para cargar un bloque de videos como lista, o elegir cámara, pantalla, video, texto y demás.
+1. **Escenas → + Fuente → Carpeta completa** para cargar un bloque de videos como lista, o elegir cámara, pantalla, video, texto y demás. Para una cámara IP o un enlace de contribución, usar **Señal profesional** (RTSP/SRT/NDI).
 2. Con **Modo estudio** activo, se prepara la siguiente escena en PVW y se manda al aire con **CORTE** o **TRANSICIÓN**.
 3. En **Anuncios**, se elige la carpeta de publicidad, el intervalo y el máximo por tanda. Con *Cortar a publicidad sin intervención* activo, la tanda entra sola; *Tanda ahora* la dispara a mano.
 4. En **Transmitir**, se pega el servidor RTMP y la clave, y se inicia la emisión.
@@ -147,12 +154,12 @@ ATELIER_SMOKE=1 npx electron .
 $env:ATELIER_SMOKE=1; npx electron .
 ```
 
-Verifica escaneo de carpetas, lista de reproducción, tanda publicitaria, dibujo del multivista, apertura de Ajustes/Transmitir/Anuncios, un anuncio ilegible, un cambio de escena con la tanda al aire y la reconexión automática ante la caída de ffmpeg. Termina con `SMOKE_OK` y código 0, o `SMOKE_FAIL`.
+Verifica escaneo de carpetas, lista de reproducción, tanda publicitaria, dibujo del multivista, apertura de Ajustes/Transmitir/Anuncios, un anuncio ilegible, un cambio de escena con la tanda al aire, la reconexión automática ante la caída de ffmpeg y el puente de señal profesional (ffmpeg → fMP4 local) con su cierre limpio. Termina con `SMOKE_OK` y código 0, o `SMOKE_FAIL`.
 
 ## Arquitectura
 
 ```text
-Fuentes (cámara, pantalla, video, imagen, texto, IP, lista)
+Fuentes (cámara, pantalla, video, imagen, texto, IP, lista, RTSP/SRT/NDI)
         │
         ▼
 StudioEngine · composición Canvas 2D + mezcla WebAudio
@@ -163,7 +170,7 @@ StudioEngine · composición Canvas 2D + mezcla WebAudio
                                    └──► RTMP
 ```
 
-- **`electron/main.cjs`** — ventana, protocolo `atelier-media` (sirve archivos locales con soporte de *range*), diálogos, escaneo recursivo de carpetas, captura de escritorio, procesos de ffmpeg y configuración.
+- **`electron/main.cjs`** — ventana, protocolo `atelier-media` (sirve archivos locales con soporte de *range*), diálogos, escaneo recursivo de carpetas, captura de escritorio, procesos de ffmpeg y configuración, y puente de señales profesionales (ffmpeg → fMP4 sobre HTTP local).
 - **`electron/preload.cjs`** — API mínima `window.atelier` con aislamiento de contexto.
 - **`src/engine/engine.ts`** — motor: handles por fuente, composición, audio, transiciones, multivista, grabación, transmisión y tanda publicitaria.
 - **`src/state/store.ts`** — estado inmutable, persistencia automática en JSON y acciones.
@@ -194,7 +201,7 @@ ATELIER está en desarrollo activo. Lo que hoy **no** hace:
 
 - Una sola salida RTMP: sin SRT/WHIP ni varios destinos en paralelo.
 - Audio con una sola pista mezclada; sin compresor, puerta de ruido, EQ ni plugins VST.
-- Sin entrada NDI, SDI o RTSP, sin filtros de video ni recorte de fuentes, sin fuente de navegador (HTML).
+- NDI y SDI/DeckLink dependen de un ffmpeg con esas entradas; el binario incluido cubre RTSP, SRT, RTMP, HLS y UDP. Sin filtros de video ni recorte de fuentes, sin fuente de navegador (HTML).
 - Sin replay, cámara virtual ni salidas independientes de preview/multivista.
 - Un solo proyecto a la vez y sin deshacer.
 - Soporte oficial solo para Windows; macOS y Linux no están probados.
@@ -206,7 +213,7 @@ El plan prioriza lo que evita salir del aire y lo que una televisora necesita pa
 1. **Confiabilidad — completado en 1.1:** reconexión de la transmisión, limitador y nivelación de audio, cartel de respaldo y registro de emisión (as-run).
 2. **Rendimiento y operación — en curso:** selección de encoder por hardware y diagnóstico ya disponibles; faltan atajos configurables y control remoto WebSocket, multivista con audímetros.
 3. **Diferenciación de canal:** tanda por reloj y pesos por campaña, cintillos con plantillas y cola de CG, filtros de audio y video básicos.
-4. **Realización competitiva con vMix:** entrada NDI/SDI, titulación, replay y salidas independientes.
+4. **Realización competitiva con vMix:** NDI/SDI nativo sin depender del build de ffmpeg, titulación, replay y salidas independientes.
 
 ## ATELIER frente a OBS Studio y vMix
 
@@ -217,7 +224,7 @@ El plan prioriza lo que evita salir del aire y lo que una televisora necesita pa
 | Parrilla con tiempos | ⚠️ plugin | ⚠️ playlist | ✅ |
 | Registro de emisión (as-run) | ❌ | ❌ | ✅ |
 | Portable, gratis y en español | ⚠️ portable | ❌ pago (USD 60–1.200) | ✅ |
-| Entrada NDI/SDI, titulación GT, replay, filtros, fuente web | ⚠️ NDI por plugin | ✅ | ❌ |
+| Entrada NDI/SDI, titulación GT, replay, filtros, fuente web | ⚠️ NDI por plugin | ✅ | ⚠️ RTSP/SRT sí; NDI/SDI con ffmpeg extendido |
 
 OBS es un switcher genérico y gratuito; vMix es el estándar de realización para televisoras en Windows. ATELIER no compite en cantidad de efectos: apunta a la continuidad de un canal con costo cero, automatización de publicidad y registro de emisión. El [roadmap](#roadmap) marca qué falta para cerrar la brecha de realización.
 

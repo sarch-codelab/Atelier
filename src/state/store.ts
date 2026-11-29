@@ -97,6 +97,8 @@ export function kindLabel(kind: SourceKind): string {
       return 'Color';
     case 'mjpeg':
       return 'Secuencia IP';
+    case 'stream':
+      return 'Señal de red';
     case 'playlist':
       return 'Lista';
     default:

@@ -25,6 +25,7 @@ const KIND_ICON: Record<string, string> = {
   text: 'T',
   color: '■',
   mjpeg: '≈',
+  stream: '⇄',
 };
 
 export function ScenesPanel({ onAddSource }: { onAddSource: () => void }) {

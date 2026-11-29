@@ -36,6 +36,13 @@ contextBridge.exposeInMainWorld('atelier', {
     append: (entry) => ipcRenderer.invoke('asrun:append', entry),
     path: () => ipcRenderer.invoke('asrun:path'),
   },
+  stream: {
+    start: (opts) => ipcRenderer.invoke('stream:start', opts),
+    stop: (id) => ipcRenderer.invoke('stream:stop', id),
+    ...(process.env.ATELIER_SMOKE === '1'
+      ? { smokeCount: () => ipcRenderer.invoke('stream:count') }
+      : {}),
+  },
   system: {
     info: () => ipcRenderer.invoke('system:info'),
     stats: () => ipcRenderer.invoke('system:stats'),
