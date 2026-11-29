@@ -204,7 +204,7 @@ El plan de trabajo prioriza lo que evita salir del aire y lo que una televisora 
 | Portable sin instalar | ⚠️ modo portable | ✅ |
 | Codificación por hardware, filtros, NDI, fuente web | ✅ | ❌ |
 
-OBS es un switcher genérico y maduro; ATELIER apunta a la continuidad de un canal. La comparación completa, con lo que falta y lo que conviene mejorar, está en la discusión del proyecto.
+OBS es un switcher genérico y maduro; ATELIER apunta a la continuidad de un canal. El roadmap de arriba marca qué falta para cerrar la brecha sin perder esa ventaja.
 
 ## Contribuir
 
