@@ -1,0 +1,79 @@
+import type {
+  AppState,
+  DesktopSource,
+  EncoderProbe,
+  LogEntry,
+  OutputSettings,
+  RundownItem,
+  ScanResult,
+  Scene,
+  Source,
+  SourceKind,
+  SystemInfo,
+  SystemStats,
+} from './types';
+
+declare global {
+  interface Window {
+    atelier: {
+      isDev: boolean;
+      smoke?: boolean;
+      config: {
+        load: () => Promise<Partial<AppState> | null>;
+        save: (data: Partial<AppState>) => Promise<{ ok: boolean; error?: string }>;
+      };
+      dialog: {
+        open: (options?: {
+          title?: string;
+          properties?: string[];
+          filters?: { name: string; extensions: string[] }[];
+        }) => Promise<string | string[] | null>;
+        openFolder: (options?: { title?: string }) => Promise<string | null>;
+        saveRecording: (suggested: string) => Promise<string | null>;
+      };
+      file: {
+        write: (path: string, data: ArrayBuffer) => Promise<{ ok: boolean; path?: string; error?: string }>;
+        reveal: (path: string) => Promise<boolean>;
+        scan: (dir: string, kinds?: ('video' | 'image' | 'audio')[]) => Promise<ScanResult>;
+      };
+      encoder: {
+        probe: () => Promise<EncoderProbe>;
+        start: (opts: {
+          target: 'record' | 'stream';
+          codec: 'h264' | 'vp8';
+          inputFormat: 'webm' | 'matroska';
+          outputPath?: string;
+          rtmpUrl?: string;
+          bitrateKbps?: number;
+        }) => Promise<{ ok: boolean; error?: string; path?: string }>;
+        write: (target: 'record' | 'stream', chunk: ArrayBuffer) => void;
+        stop: (target: 'record' | 'stream') => Promise<{ ok: boolean; code: number | null; stderr: string }>;
+        abort: (target: 'record' | 'stream') => Promise<{ ok: boolean }>;
+      };
+      system: {
+        info: () => Promise<SystemInfo>;
+        stats: () => Promise<SystemStats>;
+      };
+      desktop: {
+        sources: () => Promise<DesktopSource[]>;
+        select: (id: string) => Promise<{ ok: boolean }>;
+      };
+      onLog: (handler: (payload: { kind: string; text: string }) => void) => () => void;
+    };
+    __atelierBoot?: string;
+  }
+}
+
+export type {
+  AppState,
+  DesktopSource,
+  EncoderProbe,
+  LogEntry,
+  OutputSettings,
+  RundownItem,
+  Scene,
+  Source,
+  SourceKind,
+  SystemInfo,
+  SystemStats,
+};

@@ -1,0 +1,179 @@
+export type SourceKind =
+  | 'camera'
+  | 'display'
+  | 'media'
+  | 'audio'
+  | 'image'
+  | 'text'
+  | 'color'
+  | 'mjpeg'
+  | 'playlist';
+
+export type TransitionType = 'cut' | 'fade' | 'slide' | 'wipe';
+
+export interface LayerTransform {
+  /** Posicion y tamano normalizados (0..1) sobre el lienzo de salida. */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  opacity: number;
+  rotation: number;
+}
+
+export interface Source {
+  id: string;
+  name: string;
+  kind: SourceKind;
+  visible: boolean;
+  muted: boolean;
+  volume: number;
+  transform: LayerTransform;
+  fit: 'contain' | 'cover' | 'stretch';
+  loop: boolean;
+  /** Ruta de archivo local o URL http(s). */
+  src?: string;
+  /** Id de dispositivo de camara o de fuente de escritorio. */
+  deviceId?: string;
+  /** URL de una secuencia MJPEG (camaras IP). */
+  url?: string;
+  /** Lista de archivos que se reproducen en secuencia (carpetas importadas). */
+  playlist?: string[];
+  text?: string;
+  fontSize?: number;
+  fontFamily?: string;
+  color?: string;
+  bgColor?: string;
+  align?: 'left' | 'center' | 'right';
+  bold?: boolean;
+  scroll?: boolean;
+  scrollSpeed?: number;
+}
+
+export interface Scene {
+  id: string;
+  name: string;
+  sources: Source[];
+}
+
+export interface RundownItem {
+  id: string;
+  title: string;
+  sceneId: string;
+  duration: number;
+}
+
+export interface AdSettings {
+  enabled: boolean;
+  /** Carpeta de donde se leen los anuncios. */
+  folder: string;
+  /** Archivos de video encontrados en la carpeta. */
+  files: string[];
+  /** Cada cuantos minutos de programa entra una tanda. */
+  intervalMin: number;
+  /** Duracion maxima de una tanda, en segundos. */
+  maxSeconds: number;
+  /** Maximo de anuncios por tanda. */
+  maxPerBreak: number;
+  /** Fuente de video que se pausa durante la tanda (la pelicula). */
+  programSourceId: string | null;
+  /** Muestra el rotulo PUBLICIDAD sobre la tanda. */
+  showBug: boolean;
+}
+
+export interface AdRuntime {
+  active: boolean;
+  current: string;
+  index: number;
+  total: number;
+  remainingSec: number;
+  nextInSec: number;
+  breaks: number;
+}
+
+export interface ScanFile {
+  path: string;
+  name: string;
+  kind: 'video' | 'image' | 'audio';
+  size: number;
+  ext: string;
+}
+
+export interface ScanResult {
+  ok: boolean;
+  folder?: string;
+  files: ScanFile[];
+  truncated?: boolean;
+  error?: string;
+}
+
+export interface OutputSettings {
+  profile: 'legacy' | 'standard' | 'hd';
+  width: number;
+  height: number;
+  fps: number;
+  bitrateKbps: number;
+  showMultiview: boolean;
+  monitorAudio: boolean;
+}
+
+export interface StreamSettings {
+  url: string;
+  key: string;
+}
+
+export interface AppState {
+  scenes: Scene[];
+  activeSceneId: string;
+  previewSceneId: string;
+  selectedSourceId: string | null;
+  studioMode: boolean;
+  output: OutputSettings;
+  stream: StreamSettings;
+  rundown: RundownItem[];
+  rundownRunning: boolean;
+  rundownIndex: number;
+  rundownRemaining: number;
+  ads: AdSettings;
+  adRuntime: AdRuntime;
+}
+
+export interface SystemInfo {
+  platform: string;
+  arch: string;
+  cpuModel: string;
+  cpuCount: number;
+  memGB: number;
+  electron: string;
+  chrome: string;
+  recordingsDir: string;
+  configPath: string;
+}
+
+export interface SystemStats {
+  cpuPercent: number;
+  appMemMB: number;
+  systemMemPercent: number;
+  totalMemGB: number;
+}
+
+export interface EncoderProbe {
+  available: boolean;
+  path: string;
+  version: string | null;
+  error: string | null;
+}
+
+export interface DesktopSource {
+  id: string;
+  name: string;
+  display: string;
+  thumbnail: string;
+}
+
+export interface LogEntry {
+  id: string;
+  kind: 'info' | 'ok' | 'warn' | 'error';
+  text: string;
+  at: number;
+}

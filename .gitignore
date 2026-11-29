@@ -1,0 +1,17 @@
+# Dependencias
+node_modules/
+
+# Build y entregables
+dist/
+release/
+*.tsbuildinfo
+
+# Herramientas locales
+.cloud-attachments/
+.freebuff/
+*.log
+
+# Sistema
+.DS_Store
+Thumbs.db
+desktop.ini

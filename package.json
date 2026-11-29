@@ -1,0 +1,58 @@
+{
+  "name": "atelier-studio",
+  "productName": "ATELIER",
+  "private": true,
+  "type": "module",
+  "version": "1.0.0",
+  "description": "ATELIER - suite de produccion y emision en vivo de bajo consumo para television",
+  "main": "electron/main.cjs",
+  "author": "ATELIER",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sarch-codelab/Atelier.git"
+  },
+  "homepage": "https://github.com/sarch-codelab/Atelier#readme",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "build": "tsc --noEmit && vite build",
+    "start": "vite build && electron .",
+    "typecheck": "tsc --noEmit",
+    "pack": "vite build && electron-builder --win portable"
+  },
+  "build": {
+    "appId": "tv.atelier.studio",
+    "productName": "ATELIER",
+    "directories": {
+      "output": "release"
+    },
+    "asar": true,
+    "asarUnpack": [
+      "node_modules/ffmpeg-static/**"
+    ],
+    "files": [
+      "dist/**",
+      "electron/**",
+      "package.json"
+    ],
+    "win": {
+      "target": "portable",
+      "artifactName": "ATELIER-${version}-portable.exe"
+    }
+  },
+  "dependencies": {
+    "ffmpeg-static": "^5.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.0"
+  }
+}

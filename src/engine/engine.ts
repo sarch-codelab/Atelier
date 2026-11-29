@@ -1,0 +1,1310 @@
+import type { Scene, Source, TransitionType } from '../types';
+import { addLog, getState, setActiveScene, setAdRuntime, setPreviewScene, subscribe } from '../state/store';
+import { buildRtmpUrl, fileStamp, mediaUrl, pickRecorderFormat, type RecorderFormat } from './media';
+
+interface Handle {
+  key: string;
+  source: Source;
+  video?: HTMLVideoElement;
+  audioEl?: HTMLAudioElement;
+  image?: HTMLImageElement;
+  stream?: MediaStream;
+  gain?: GainNode;
+  analyser?: AnalyserNode;
+  buf?: Uint8Array<ArrayBuffer>;
+  node?: AudioNode;
+  error?: string;
+  /** Posicion actual dentro de una lista de reproduccion. */
+  index?: number;
+  files?: string[];
+  destroy: () => void;
+}
+
+function sourceKey(source: Source): string {
+  return [
+    source.kind,
+    source.src || '',
+    source.deviceId || '',
+    source.url || '',
+    source.playlist ? `${source.playlist.length}:${source.playlist[0] || ''}` : '',
+  ].join('|');
+}
+
+function drawable(el: HTMLVideoElement | HTMLImageElement | undefined) {
+  if (!el) return false;
+  if (el instanceof HTMLVideoElement) return el.readyState >= 2 && el.videoWidth > 0;
+  return el.complete && el.naturalWidth > 0;
+}
+
+class StudioEngine {
+  program: HTMLCanvasElement | null = null;
+  fps = 0;
+  dropped = 0;
+
+  recording = false;
+  streaming = false;
+  recordStartedAt = 0;
+  streamStartedAt = 0;
+  recordPath: string | null = null;
+  lastError: string | null = null;
+
+  private ctx: CanvasRenderingContext2D | null = null;
+  private handles = new Map<string, Handle>();
+  private creating = new Set<string>();
+  private failed = new Map<string, number>();
+  private meters = new Map<string, number>();
+  private audio: AudioContext | null = null;
+  private master: GainNode | null = null;
+  private monitor: GainNode | null = null;
+  private dest: MediaStreamAudioDestinationNode | null = null;
+  private masterAnalyser: AnalyserNode | null = null;
+  private masterBuf: Uint8Array<ArrayBuffer> | null = null;
+  private masterMeter = 0;
+  private snapshot: HTMLCanvasElement | null = null;
+  private transition: { start: number; duration: number; type: TransitionType } | null = null;
+  private raf = 0;
+  private lastFrameTime = 0;
+  private frameCount = 0;
+  private fpsWindow = 0;
+  private unsubscribe: (() => void) | null = null;
+
+  private recorder: MediaRecorder | null = null;
+  private streamer: MediaRecorder | null = null;
+  private chunks: BlobPart[] = [];
+  private recordFormat: RecorderFormat | null = null;
+  private recordUsesFfmpeg = false;
+  private streamFormat: RecorderFormat | null = null;
+  private recordStream: MediaStream | null = null;
+  private streamStream: MediaStream | null = null;
+
+  /* tanda publicitaria automatica */
+  private adTicker: number | undefined;
+  private adPlaying = false;
+  private adClock = 0;
+  private adBreakStartedAt = 0;
+  private adQueue: string[] = [];
+  private adIndex = 0;
+  private adVideo: HTMLVideoElement | null = null;
+  private adGain: GainNode | null = null;
+  private pausedProgram: { sourceId: string; sceneId: string; video: HTMLVideoElement } | null = null;
+  /** Marca de tiempo del anuncio actual, para detectar los que no abren. */
+  private adItemStartedAt = 0;
+  /** Evita que el detector de anuncios trabados avance dos veces a la vez. */
+  private adSwitching = false;
+  private adFailures = 0;
+
+  /* -------------------------------------------------------------- */
+  /* ciclo de vida                                                  */
+  /* -------------------------------------------------------------- */
+
+  attach(canvas: HTMLCanvasElement) {
+    if (this.program === canvas) return;
+    this.program = canvas;
+    this.ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+    this.ensureAudio();
+    this.applyResolution();
+    if (!this.unsubscribe) {
+      this.unsubscribe = subscribe(() => this.sync());
+      window.addEventListener('pointerdown', this.resumeAudio, true);
+    }
+    this.sync();
+    this.startLoop();
+    this.startAdTicker();
+  }
+
+  detach() {
+    if (this.raf) cancelAnimationFrame(this.raf);
+    this.raf = 0;
+    this.stopAdTicker();
+    this.adPlaying = false;
+    this.adSwitching = false;
+    this.pausedProgram = null;
+    this.unsubscribe?.();
+    this.unsubscribe = null;
+    for (const [id, handle] of [...this.handles]) this.destroyHandle(id, handle);
+    this.program = null;
+    this.ctx = null;
+  }
+
+  private applyResolution() {
+    const { width, height } = getState().output;
+    if (!this.program) return;
+    if (this.program.width !== width) this.program.width = width;
+    if (this.program.height !== height) this.program.height = height;
+    if (!this.snapshot) this.snapshot = document.createElement('canvas');
+    this.snapshot.width = width;
+    this.snapshot.height = height;
+  }
+
+  /* -------------------------------------------------------------- */
+  /* audio                                                          */
+  /* -------------------------------------------------------------- */
+
+  private ensureAudio(): AudioContext | null {
+    if (this.audio) return this.audio;
+    try {
+      const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const audio = new Ctx({ latencyHint: 'interactive' });
+      this.audio = audio;
+      this.master = audio.createGain();
+      this.masterAnalyser = audio.createAnalyser();
+      this.masterAnalyser.fftSize = 512;
+      this.masterBuf = new Uint8Array(new ArrayBuffer(this.masterAnalyser.fftSize));
+      this.monitor = audio.createGain();
+      this.dest = audio.createMediaStreamDestination();
+      this.master.connect(this.masterAnalyser);
+      this.masterAnalyser.connect(this.monitor);
+      this.monitor.connect(audio.destination);
+      this.masterAnalyser.connect(this.dest);
+      this.monitor.gain.value = getState().output.monitorAudio ? 1 : 0;
+      return audio;
+    } catch (err) {
+      addLog('error', `No se pudo iniciar el motor de audio: ${String(err)}`);
+      return null;
+    }
+  }
+
+  resumeAudio = () => {
+    if (this.audio && this.audio.state === 'suspended') {
+      void this.audio.resume();
+    }
+  };
+
+  private connectNode(handle: Handle, node: AudioNode) {
+    if (!this.audio || !this.master) return;
+    const gain = this.audio.createGain();
+    const analyser = this.audio.createAnalyser();
+    analyser.fftSize = 256;
+    const target = handle.source.muted ? 0 : handle.source.volume;
+    gain.gain.value = target;
+    node.connect(gain);
+    gain.connect(analyser);
+    analyser.connect(this.master);
+    handle.node = node;
+    handle.gain = gain;
+    handle.analyser = analyser;
+    handle.buf = new Uint8Array(new ArrayBuffer(analyser.fftSize));
+  }
+
+  private attachStreamAudio(handle: Handle, stream: MediaStream) {
+    if (!stream.getAudioTracks().length) return;
+    const audio = this.ensureAudio();
+    if (!audio) return;
+    try {
+      this.connectNode(handle, audio.createMediaStreamSource(stream));
+    } catch {
+      /* sin audio disponible */
+    }
+  }
+
+  private attachElementAudio(handle: Handle, el: HTMLMediaElement) {
+    const audio = this.ensureAudio();
+    if (!audio) return;
+    try {
+      el.volume = 1;
+      this.connectNode(handle, audio.createMediaElementSource(el));
+    } catch {
+      /* ya conectado */
+    }
+  }
+
+  meter(id: string): number {
+    return this.meters.get(id) || 0;
+  }
+
+  getMasterMeter(): number {
+    return this.masterMeter;
+  }
+
+  private readMeters() {
+    for (const [id, handle] of this.handles) {
+      if (!handle.analyser || !handle.buf) continue;
+      handle.analyser.getByteTimeDomainData(handle.buf);
+      let peak = 0;
+      for (let i = 0; i < handle.buf.length; i++) {
+        const value = Math.abs(handle.buf[i] - 128) / 128;
+        if (value > peak) peak = value;
+      }
+      this.meters.set(id, peak);
+    }
+    if (this.masterAnalyser && this.masterBuf) {
+      this.masterAnalyser.getByteTimeDomainData(this.masterBuf);
+      let peak = 0;
+      for (let i = 0; i < this.masterBuf.length; i++) {
+        const value = Math.abs(this.masterBuf[i] - 128) / 128;
+        if (value > peak) peak = value;
+      }
+      this.masterMeter = peak;
+    }
+  }
+
+  /* -------------------------------------------------------------- */
+  /* fuentes                                                        */
+  /* -------------------------------------------------------------- */
+
+  /** Fuentes ocultas con decodificador de video no se cargan (ahorra CPU y RAM). */
+  private wantsDecoding(source: Source): boolean {
+    const visual = ['media', 'playlist', 'image', 'camera', 'display', 'mjpeg'];
+    return source.visible || !visual.includes(source.kind);
+  }
+
+  private isNeeded(id: string): boolean {
+    const st = getState();
+    const sceneIds = new Set<string>([st.activeSceneId]);
+    if (st.studioMode && st.previewSceneId) sceneIds.add(st.previewSceneId);
+    return st.scenes.some(
+      (scene) => sceneIds.has(scene.id) && scene.sources.some((s) => s.id === id && this.wantsDecoding(s)),
+    );
+  }
+
+  private destroyHandle(id: string, handle: Handle) {
+    try {
+      handle.destroy();
+    } catch {
+      /* ignore */
+    }
+    this.handles.delete(id);
+    this.meters.delete(id);
+  }
+
+  private sync() {
+    const st = getState();
+    const sceneIds = new Set<string>([st.activeSceneId]);
+    if (st.studioMode && st.previewSceneId) sceneIds.add(st.previewSceneId);
+
+    const wanted: Source[] = [];
+    for (const scene of st.scenes) {
+      if (sceneIds.has(scene.id)) wanted.push(...scene.sources.filter((source) => this.wantsDecoding(source)));
+    }
+    const wantedIds = new Set(wanted.map((s) => s.id));
+
+    for (const [id, handle] of [...this.handles]) {
+      if (!wantedIds.has(id)) this.destroyHandle(id, handle);
+    }
+
+    for (const source of wanted) {
+      const key = sourceKey(source);
+      const existing = this.handles.get(source.id);
+      if (existing && existing.key !== key) this.destroyHandle(source.id, existing);
+      const handle = this.handles.get(source.id);
+      if (!handle) {
+        if (this.creating.has(source.id)) continue;
+        const failedAt = this.failed.get(source.id);
+        if (failedAt && Date.now() - failedAt < 8000) continue;
+        void this.createFor(source, key);
+        continue;
+      }
+      handle.source = source;
+      const target = source.muted ? 0 : source.volume;
+      if (handle.gain && Math.abs(handle.gain.gain.value - target) > 0.004) {
+        handle.gain.gain.value = target;
+      }
+      if (handle.video && source.kind === 'media') {
+        handle.video.loop = source.loop;
+      }
+      if (handle.audioEl) handle.audioEl.loop = source.loop;
+    }
+
+    if (this.monitor && this.audio) {
+      const want = st.output.monitorAudio ? 1 : 0;
+      if (Math.abs(this.monitor.gain.value - want) > 0.01) this.monitor.gain.value = want;
+    }
+  }
+
+  private async createFor(source: Source, key: string) {
+    this.creating.add(source.id);
+    try {
+      const handle = await this.build(source, key);
+      if (!this.isNeeded(source.id)) {
+        handle.destroy();
+        return;
+      }
+      this.handles.set(source.id, handle);
+      this.failed.delete(source.id);
+      if (handle.error) addLog('warn', `${source.name}: ${handle.error}`);
+    } catch (err) {
+      this.failed.set(source.id, Date.now());
+      const message = err instanceof Error ? err.message : String(err);
+      addLog('error', `${source.name}: ${message}`);
+    } finally {
+      this.creating.delete(source.id);
+    }
+  }
+
+  private async build(source: Source, key: string): Promise<Handle> {
+    const handle: Handle = { key, source, destroy: () => {} };
+
+    switch (source.kind) {
+      case 'camera': {
+        const videoConstraints: MediaTrackConstraints = source.deviceId
+          ? { deviceId: { exact: source.deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
+          : { width: { ideal: 1280 }, height: { ideal: 720 } };
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: videoConstraints });
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: videoConstraints });
+        }
+        const video = document.createElement('video');
+        video.muted = true;
+        video.autoplay = true;
+        video.playsInline = true;
+        video.srcObject = stream;
+        await video.play().catch(() => {});
+        handle.video = video;
+        handle.stream = stream;
+        handle.destroy = () => {
+          stream.getTracks().forEach((track) => track.stop());
+          video.srcObject = null;
+          handle.gain?.disconnect();
+        };
+        this.attachStreamAudio(handle, stream);
+        return handle;
+      }
+
+      case 'display': {
+        await window.atelier.desktop.select(source.deviceId || '');
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 30 }, audio: true });
+        } catch {
+          stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 30 } });
+        }
+        const video = document.createElement('video');
+        video.muted = true;
+        video.autoplay = true;
+        video.playsInline = true;
+        video.srcObject = stream;
+        await video.play().catch(() => {});
+        handle.video = video;
+        handle.stream = stream;
+        handle.destroy = () => {
+          stream.getTracks().forEach((track) => track.stop());
+          video.srcObject = null;
+          handle.gain?.disconnect();
+        };
+        this.attachStreamAudio(handle, stream);
+        return handle;
+      }
+
+      case 'media': {
+        const video = document.createElement('video');
+        video.crossOrigin = 'anonymous';
+        video.src = mediaUrl(source.src || '');
+        video.loop = source.loop;
+        video.muted = false;
+        video.autoplay = true;
+        video.playsInline = true;
+        video.preload = 'auto';
+        await this.waitForElement(video);
+        await video.play().catch(() => {});
+        handle.video = video;
+        if (!drawable(video)) handle.error = 'No se pudo abrir el archivo';
+        handle.destroy = () => {
+          video.pause();
+          video.removeAttribute('src');
+          video.load();
+          handle.gain?.disconnect();
+        };
+        this.attachElementAudio(handle, video);
+        return handle;
+      }
+
+      case 'playlist': {
+        const files = (source.playlist || []).filter(Boolean);
+        if (!files.length) {
+          handle.error = 'Lista vacía';
+          return handle;
+        }
+        const video = document.createElement('video');
+        video.crossOrigin = 'anonymous';
+        video.playsInline = true;
+        video.preload = 'auto';
+        video.muted = false;
+        video.autoplay = true;
+        handle.files = files;
+        handle.index = 0;
+        const playIndex = (index: number) => {
+          handle.index = index;
+          video.src = mediaUrl(files[index]);
+          void video.play().catch(() => {});
+        };
+        const advance = () => {
+          const next = (handle.index ?? 0) + 1;
+          if (next < files.length) {
+            playIndex(next);
+            return;
+          }
+          if (handle.source.loop) playIndex(0);
+        };
+        video.addEventListener('ended', advance);
+        playIndex(0);
+        await this.waitForElement(video);
+        await video.play().catch(() => {});
+        handle.video = video;
+        if (!drawable(video)) handle.error = 'No se pudo abrir el primer archivo';
+        handle.destroy = () => {
+          video.removeEventListener('ended', advance);
+          video.pause();
+          video.removeAttribute('src');
+          video.load();
+          handle.gain?.disconnect();
+        };
+        this.attachElementAudio(handle, video);
+        return handle;
+      }
+
+      case 'audio': {
+        const el = document.createElement('audio');
+        el.crossOrigin = 'anonymous';
+        el.src = mediaUrl(source.src || '');
+        el.loop = source.loop;
+        el.autoplay = true;
+        await this.waitForElement(el);
+        await el.play().catch(() => {});
+        handle.audioEl = el;
+        handle.destroy = () => {
+          el.pause();
+          el.removeAttribute('src');
+          handle.gain?.disconnect();
+        };
+        this.attachElementAudio(handle, el);
+        return handle;
+      }
+
+      case 'image': {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.decoding = 'async';
+        img.src = mediaUrl(source.src || '');
+        await img.decode().catch(() => {});
+        handle.image = img;
+        handle.destroy = () => {
+          img.src = '';
+        };
+        return handle;
+      }
+
+      case 'mjpeg': {
+        const img = new Image();
+        if (source.url) {
+          img.src = source.url;
+        }
+        handle.image = img;
+        handle.destroy = () => {
+          img.src = '';
+        };
+        return handle;
+      }
+
+      default:
+        return handle;
+    }
+  }
+
+  /** Posicion de una lista de reproduccion, para la interfaz. */
+  playlistState(id: string): { index: number; total: number } | null {
+    const handle = this.handles.get(id);
+    if (!handle || handle.source.kind !== 'playlist' || !handle.files?.length) return null;
+    return { index: handle.index ?? 0, total: handle.files.length };
+  }
+
+  /** Salta al siguiente o anterior archivo de una lista de reproduccion. */
+  playlistSkip(id: string, direction: 1 | -1) {
+    const handle = this.handles.get(id);
+    const files = handle?.files;
+    const video = handle?.video;
+    if (!handle || !files?.length || !video) return;
+    let next = (handle.index ?? 0) + direction;
+    if (next < 0) next = files.length - 1;
+    if (next >= files.length) next = 0;
+    handle.index = next;
+    video.src = mediaUrl(files[next]);
+    void video.play().catch(() => {});
+  }
+
+  private waitForElement(el: HTMLMediaElement, timeout = 5000): Promise<void> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      el.addEventListener('loadeddata', done, { once: true });
+      el.addEventListener('error', done, { once: true });
+      setTimeout(done, timeout);
+    });
+  }
+
+  /* -------------------------------------------------------------- */
+  /* dibujo                                                         */
+  /* -------------------------------------------------------------- */
+
+  private drawSource(ctx: CanvasRenderingContext2D, source: Source, now: number, w: number, h: number) {
+    const t = source.transform;
+    const dx = t.x * w;
+    const dy = t.y * h;
+    const dw = Math.max(1, t.w * w);
+    const dh = Math.max(1, t.h * h);
+
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, t.opacity));
+    if (t.rotation) {
+      ctx.translate(dx + dw / 2, dy + dh / 2);
+      ctx.rotate((t.rotation * Math.PI) / 180);
+      ctx.translate(-(dx + dw / 2), -(dy + dh / 2));
+    }
+
+    if (source.kind === 'text') {
+      this.drawText(ctx, source, dx, dy, dw, dh);
+      ctx.restore();
+      return;
+    }
+
+    if (source.kind === 'color') {
+      ctx.fillStyle = source.color || '#000000';
+      ctx.fillRect(dx, dy, dw, dh);
+      ctx.restore();
+      return;
+    }
+
+    const handle = this.handles.get(source.id);
+    const element = handle?.video || handle?.image;
+    if (drawable(element)) {
+      this.drawContained(ctx, element as HTMLVideoElement | HTMLImageElement, source.fit, dx, dy, dw, dh);
+    } else {
+      this.drawPlaceholder(ctx, source, dx, dy, dw, dh, handle?.error);
+    }
+    ctx.restore();
+  }
+
+  private drawContained(
+    ctx: CanvasRenderingContext2D,
+    el: HTMLVideoElement | HTMLImageElement,
+    fit: Source['fit'],
+    dx: number,
+    dy: number,
+    dw: number,
+    dh: number,
+  ) {
+    const sw = el instanceof HTMLVideoElement ? el.videoWidth : el.naturalWidth;
+    const sh = el instanceof HTMLVideoElement ? el.videoHeight : el.naturalHeight;
+    if (!sw || !sh) return;
+    if (fit === 'stretch') {
+      ctx.drawImage(el, dx, dy, dw, dh);
+      return;
+    }
+    const scale = fit === 'cover' ? Math.max(dw / sw, dh / sh) : Math.min(dw / sw, dh / sh);
+    const w2 = sw * scale;
+    const h2 = sh * scale;
+    const x2 = dx + (dw - w2) / 2;
+    const y2 = dy + (dh - h2) / 2;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(dx, dy, dw, dh);
+    ctx.clip();
+    ctx.drawImage(el, x2, y2, w2, h2);
+    ctx.restore();
+  }
+
+  private drawPlaceholder(
+    ctx: CanvasRenderingContext2D,
+    source: Source,
+    dx: number,
+    dy: number,
+    dw: number,
+    dh: number,
+    error?: string,
+  ) {
+    ctx.fillStyle = 'rgba(18, 24, 32, 0.92)';
+    ctx.fillRect(dx, dy, dw, dh);
+    ctx.save();
+    ctx.strokeStyle = error ? 'rgba(255, 92, 92, 0.55)' : 'rgba(255, 178, 122, 0.35)';
+    ctx.setLineDash([6, 6]);
+    ctx.lineWidth = 2;
+    ctx.strokeRect(dx + 1, dy + 1, dw - 2, dh - 2);
+    ctx.restore();
+    const size = Math.max(11, Math.min(22, dh * 0.09));
+    ctx.fillStyle = error ? '#ff8b8b' : '#9fb0c3';
+    ctx.font = `600 ${size}px Inter, Segoe UI, Arial, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const label = error ? `${source.name} · sin señal` : `${source.name} · en espera`;
+    if (dw > 80) ctx.fillText(label, dx + dw / 2, dy + dh / 2, dw * 0.9);
+  }
+
+  private drawText(ctx: CanvasRenderingContext2D, source: Source, dx: number, dy: number, dw: number, dh: number) {
+    const size = Math.max(8, source.fontSize || 48);
+    ctx.font = `${source.bold ? '700' : '500'} ${size}px ${source.fontFamily || 'Inter, Segoe UI, Arial, sans-serif'}`;
+    ctx.textBaseline = 'middle';
+
+    if (source.bgColor && source.bgColor !== 'transparent') {
+      ctx.fillStyle = source.bgColor;
+      ctx.fillRect(dx, dy, dw, dh);
+    }
+
+    ctx.fillStyle = source.color || '#ffffff';
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(dx, dy, dw, dh);
+    ctx.clip();
+
+    const lines = (source.text || '').split('\n');
+    if (source.scroll) {
+      const text = lines.join('   ·   ');
+      const textWidth = ctx.measureText(text).width;
+      const span = textWidth + dw * 0.12;
+      const offset = ((Date.now() / 1000) * (source.scrollSpeed || 140)) % span;
+      ctx.textAlign = 'left';
+      const x = dx + dw - offset;
+      const y = dy + dh / 2;
+      ctx.fillText(text, x, y);
+      ctx.fillText(text, x + span, y);
+    } else {
+      ctx.textAlign = source.align || 'center';
+      const x = source.align === 'left' ? dx + dw * 0.02 : source.align === 'right' ? dx + dw * 0.98 : dx + dw / 2;
+      const lineHeight = size * 1.22;
+      const startY = dy + dh / 2 - ((lines.length - 1) * lineHeight) / 2;
+      lines.forEach((line, index) => {
+        ctx.fillText(line, x, startY + index * lineHeight, dw * 0.98);
+      });
+    }
+    ctx.restore();
+  }
+
+  private startLoop() {
+    if (this.raf) return;
+    const loop = (time: number) => {
+      this.raf = requestAnimationFrame(loop);
+      const st = getState();
+      const interval = 1000 / Math.max(1, st.output.fps);
+      if (time - this.lastFrameTime < interval - 1.5) return;
+      if (time - this.lastFrameTime > interval * 2.5) this.dropped++;
+      this.lastFrameTime = time;
+      if (time - this.fpsWindow >= 1000) {
+        this.fps = Math.round((this.frameCount * 1000) / (time - this.fpsWindow || 1000));
+        this.frameCount = 0;
+        this.fpsWindow = time;
+      }
+      this.render(time);
+      this.frameCount++;
+      this.readMeters();
+    };
+    this.raf = requestAnimationFrame(loop);
+  }
+
+  private render(now: number) {
+    const ctx = this.ctx;
+    const canvas = this.program;
+    if (!ctx || !canvas) return;
+    const st = getState();
+    const out = st.output;
+    if (canvas.width !== out.width || canvas.height !== out.height) this.applyResolution();
+    const w = canvas.width;
+    const h = canvas.height;
+
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, w, h);
+
+    const scene = st.scenes.find((item) => item.id === st.activeSceneId);
+    if (scene) {
+      for (const source of scene.sources) {
+        if (source.visible) this.drawSource(ctx, source, now, w, h);
+      }
+    }
+
+    if (this.transition && this.snapshot) {
+      const p = Math.min(1, (now - this.transition.start) / Math.max(1, this.transition.duration));
+      const ease = p * p * (3 - 2 * p);
+      ctx.save();
+      if (this.transition.type === 'slide') {
+        ctx.drawImage(this.snapshot, -ease * w, 0, w, h);
+      } else if (this.transition.type === 'wipe') {
+        ctx.beginPath();
+        ctx.rect(w * (1 - ease), 0, w * ease, h);
+        ctx.clip();
+        ctx.drawImage(this.snapshot, 0, 0, w, h);
+      } else {
+        ctx.globalAlpha = 1 - ease;
+        ctx.drawImage(this.snapshot, 0, 0, w, h);
+      }
+      ctx.restore();
+      if (p >= 1) this.transition = null;
+    }
+
+    this.drawAdLayer(ctx, w, h);
+  }
+
+  /** Dibuja una escena en otro lienzo (previsualizacion, multivista). */
+  drawSceneTo(ctx: CanvasRenderingContext2D, sceneId: string, w: number, h: number) {
+    ctx.fillStyle = '#05070a';
+    ctx.fillRect(0, 0, w, h);
+    const st = getState();
+    const scene = st.scenes.find((item) => item.id === sceneId);
+    if (!scene) return;
+    this.drawScaled(ctx, w, h, () => {
+      const now = performance.now();
+      for (const source of scene.sources) {
+        if (source.visible) this.drawSource(ctx, source, now, st.output.width, st.output.height);
+      }
+      // El multivista del programa tambien muestra la tanda publicitaria.
+      if (sceneId === st.activeSceneId && this.adPlaying) {
+        this.drawAdLayer(ctx, st.output.width, st.output.height);
+      }
+    });
+  }
+
+  /** Dibuja una fuente sobre el lienzo de salida, escalada a la miniatura. */
+  drawSourceTo(ctx: CanvasRenderingContext2D, source: Source, w: number, h: number) {
+    ctx.fillStyle = '#05070a';
+    ctx.fillRect(0, 0, w, h);
+    const st = getState();
+    this.drawScaled(ctx, w, h, () => {
+      this.drawSource(ctx, source, performance.now(), st.output.width, st.output.height);
+    });
+  }
+
+  /** Ejecuta el dibujo en coordenadas de salida y lo ajusta al lienzo destino. */
+  private drawScaled(ctx: CanvasRenderingContext2D, w: number, h: number, paint: () => void) {
+    const st = getState();
+    const vw = Math.max(1, st.output.width);
+    const vh = Math.max(1, st.output.height);
+    const scale = Math.min(w / vw, h / vh);
+    ctx.save();
+    ctx.translate((w - vw * scale) / 2, (h - vh * scale) / 2);
+    ctx.scale(scale, scale);
+    ctx.beginPath();
+    ctx.rect(0, 0, vw, vh);
+    ctx.clip();
+    paint();
+    ctx.restore();
+  }
+
+  /* -------------------------------------------------------------- */
+  /* tanda publicitaria automatica                                  */
+  /* -------------------------------------------------------------- */
+
+  isAdOnAir(): boolean {
+    return this.adPlaying;
+  }
+
+  private startAdTicker() {
+    if (this.adTicker) return;
+    this.adTicker = window.setInterval(() => this.tickAds(), 1000);
+  }
+
+  private stopAdTicker() {
+    if (this.adTicker) window.clearInterval(this.adTicker);
+    this.adTicker = undefined;
+  }
+
+  /** Fuente de video que hace de "programa" (la pelicula que se pausa). */
+  private programHandle(): Handle | undefined {
+    const st = getState();
+    const scene = st.scenes.find((item) => item.id === st.activeSceneId);
+    if (!scene) return undefined;
+    const chosen = st.ads.programSourceId
+      ? scene.sources.find((item) => item.id === st.ads.programSourceId)
+      : undefined;
+    const fallback = scene.sources.find(
+      (item) => (item.kind === 'media' || item.kind === 'playlist') && item.visible,
+    );
+    const source = chosen || fallback;
+    return source ? this.handles.get(source.id) : undefined;
+  }
+
+  private tickAds() {
+    const st = getState();
+    if (this.adPlaying) {
+      this.checkPausedProgram();
+      const elapsed = (Date.now() - this.adBreakStartedAt) / 1000;
+      const remaining = Math.max(0, st.ads.maxSeconds - elapsed);
+      if (Math.round(remaining) !== st.adRuntime.remainingSec) setAdRuntime({ remainingSec: Math.round(remaining) });
+      if (remaining <= 0) {
+        this.stopAdBreak('duracion maxima alcanzada');
+        return;
+      }
+      this.checkStuckAd();
+      return;
+    }
+
+    if (!st.ads.enabled || st.ads.files.length === 0) {
+      if (this.adClock !== 0) {
+        this.adClock = 0;
+        setAdRuntime({ nextInSec: 0 });
+      }
+      return;
+    }
+
+    const program = this.programHandle();
+    const playing = program?.video ? !program.video.paused && !program.video.ended && program.video.readyState >= 2 : false;
+    const until = Math.max(0, Math.round(st.ads.intervalMin * 60 - this.adClock));
+    if (!playing) {
+      if (until !== st.adRuntime.nextInSec) setAdRuntime({ nextInSec: until });
+      return;
+    }
+
+    this.adClock += 1;
+    const left = Math.max(0, Math.round(st.ads.intervalMin * 60 - this.adClock));
+    if (left !== st.adRuntime.nextInSec) setAdRuntime({ nextInSec: left });
+    if (left <= 0) void this.startAdBreak();
+  }
+
+  /**
+   * Si la escena cambió durante la tanda, la fuente del programa pausado puede
+   * haberse destruido. En ese caso dejamos de intentar reanudarla.
+   */
+  private checkPausedProgram() {
+    const paused = this.pausedProgram;
+    if (!paused) return;
+    const handle = this.handles.get(paused.sourceId);
+    if (!handle || handle.video !== paused.video || !this.isNeeded(paused.sourceId)) {
+      this.pausedProgram = null;
+      addLog('info', 'La escena cambió durante la tanda: el programa anterior no se reanuda');
+    }
+  }
+
+  /** Si un anuncio no abre (archivo roto, codec o disco lento) pasa al siguiente. */
+  private checkStuckAd() {
+    if (!this.adPlaying || this.adSwitching) return;
+    if (Date.now() - this.adItemStartedAt < 5000) return;
+    const video = this.adVideo;
+    if (video && !video.paused && video.readyState >= 2) return;
+    this.adFailures += 1;
+    addLog('warn', `El anuncio no abrió: ${this.adLabel(this.adQueue[this.adIndex] || 'anuncio')}`);
+    if (this.adFailures >= Math.min(3, Math.max(1, this.adQueue.length))) {
+      this.stopAdBreak('no se pudo abrir ningún anuncio');
+      return;
+    }
+    void this.advanceAd(true);
+  }
+
+  /** Emite una tanda con los anuncios configurados (o con los archivos indicados). */
+  async startAdBreak(files?: string[]): Promise<{ ok: boolean; error?: string }> {
+    const st = getState();
+    const pool = (files && files.length ? files : st.ads.files).filter(Boolean);
+    if (!pool.length) {
+      addLog('warn', 'No hay anuncios cargados: elige una carpeta de publicidad');
+      return { ok: false, error: 'No hay anuncios cargados' };
+    }
+    if (this.adPlaying) return { ok: false, error: 'Ya hay una tanda al aire' };
+
+    const shuffled = [...pool];
+    for (let i = shuffled.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+    this.adQueue = shuffled.slice(0, Math.max(1, Math.min(20, st.ads.maxPerBreak)));
+    this.adIndex = 0;
+    this.adPlaying = true;
+    this.adSwitching = false;
+    this.adFailures = 0;
+    this.adBreakStartedAt = Date.now();
+    this.adItemStartedAt = Date.now();
+    this.adClock = 0;
+
+    const program = this.programHandle();
+    this.pausedProgram = null;
+    if (program?.video && program.source) {
+      this.pausedProgram = {
+        sourceId: program.source.id,
+        sceneId: st.activeSceneId,
+        video: program.video,
+      };
+      try {
+        program.video.pause();
+      } catch {
+        /* ignore */
+      }
+    }
+
+    try {
+      await this.playAd(this.adQueue[0]);
+    } catch (err) {
+      this.stopAdBreak('no se pudo abrir el primer anuncio');
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+    setAdRuntime({
+      active: true,
+      index: 1,
+      total: this.adQueue.length,
+      remainingSec: Math.round(st.ads.maxSeconds),
+      nextInSec: 0,
+      breaks: st.adRuntime.breaks + 1,
+    });
+    addLog('ok', `Tanda publicitaria al aire: ${this.adQueue.length} anuncios`);
+    return { ok: true };
+  }
+
+  private adLabel(path: string): string {
+    const clean = path.replace(/\\/g, '/');
+    return decodeURIComponent(clean.split('/').pop() || clean);
+  }
+
+  private async playAd(path: string) {
+    const audio = this.ensureAudio();
+    let video = this.adVideo;
+    if (!video) {
+      video = document.createElement('video');
+      video.crossOrigin = 'anonymous';
+      video.playsInline = true;
+      video.preload = 'auto';
+      video.muted = false;
+      this.adVideo = video;
+      if (audio && this.master) {
+        try {
+          const source = audio.createMediaElementSource(video);
+          const gain = audio.createGain();
+          gain.gain.value = 1;
+          source.connect(gain);
+          gain.connect(this.master);
+          this.adGain = gain;
+        } catch {
+          /* sin audio para anuncios */
+        }
+      }
+      video.addEventListener('ended', () => void this.advanceAd());
+      video.addEventListener('error', () => void this.advanceAd());
+    }
+    this.adItemStartedAt = Date.now();
+    try {
+      video.pause();
+      video.currentTime = 0;
+    } catch {
+      /* un archivo que aún no cargó no permite buscar */
+    }
+    video.src = mediaUrl(path);
+    setAdRuntime({ current: this.adLabel(path) });
+    try {
+      await video.play();
+      this.adFailures = 0;
+    } catch {
+      /* el vigilante de la tanda decide si pasa al siguiente anuncio */
+    }
+  }
+
+  private async advanceAd(skip = false) {
+    if (!this.adPlaying || this.adSwitching) return;
+    this.adSwitching = true;
+    try {
+      const st = getState();
+      if ((Date.now() - this.adBreakStartedAt) / 1000 >= st.ads.maxSeconds) {
+        this.stopAdBreak('duracion maxima alcanzada');
+        return;
+      }
+      this.adIndex += 1;
+      if (this.adIndex >= this.adQueue.length) {
+        this.stopAdBreak(skip ? 'no quedan anuncios disponibles' : 'tanda completa');
+        return;
+      }
+      setAdRuntime({ index: this.adIndex + 1 });
+      await this.playAd(this.adQueue[this.adIndex]);
+    } finally {
+      this.adSwitching = false;
+    }
+  }
+
+  /** Corta la tanda y devuelve el programa al aire donde estaba. */
+  stopAdBreak(reason = 'corte manual'): { ok: boolean } {
+    if (!this.adPlaying) return { ok: false };
+    this.adPlaying = false;
+    this.adSwitching = false;
+    this.adFailures = 0;
+    this.adItemStartedAt = 0;
+    if (this.adVideo) {
+      try {
+        this.adVideo.pause();
+        this.adVideo.removeAttribute('src');
+        this.adVideo.load();
+      } catch {
+        /* el anuncio ya estaba cerrado */
+      }
+    }
+    const paused = this.pausedProgram;
+    this.pausedProgram = null;
+    if (paused) {
+      const handle = this.handles.get(paused.sourceId);
+      if (handle && handle.video === paused.video) {
+        void paused.video.play().catch(() => {});
+      } else {
+        addLog('info', 'El programa pausado ya no está en escena: sigue la escena actual');
+      }
+    }
+    this.adClock = 0;
+    this.adQueue = [];
+    this.adIndex = 0;
+    setAdRuntime({
+      active: false,
+      current: '',
+      index: 0,
+      total: 0,
+      remainingSec: 0,
+      nextInSec: Math.round(getState().ads.intervalMin * 60),
+    });
+    addLog('info', `Tanda publicitaria finalizada (${reason})`);
+    return { ok: true };
+  }
+
+  private drawAdLayer(ctx: CanvasRenderingContext2D, w: number, h: number) {
+    const st = getState();
+    if (!this.adPlaying) return;
+    const video = this.adVideo;
+    if (video && drawable(video)) {
+      this.drawContained(ctx, video, 'cover', 0, 0, w, h);
+    } else {
+      ctx.fillStyle = '#05070a';
+      ctx.fillRect(0, 0, w, h);
+    }
+    if (!st.ads.showBug) return;
+    const total = Math.max(1, this.adQueue.length);
+    const label = `PUBLICIDAD · ${Math.min(this.adIndex + 1, total)}/${total}`;
+    const size = Math.max(12, Math.round(h * 0.026));
+    ctx.save();
+    ctx.font = `700 ${size}px Inter, Segoe UI, Arial, sans-serif`;
+    const textWidth = ctx.measureText(label).width;
+    const pad = size * 0.6;
+    const boxH = size * 1.9;
+    ctx.fillStyle = 'rgba(200, 16, 46, 0.94)';
+    ctx.fillRect(w * 0.028, h * 0.045, textWidth + pad * 2, boxH);
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, w * 0.028 + pad, h * 0.045 + boxH / 2 + 1);
+    ctx.restore();
+  }
+
+  /* -------------------------------------------------------------- */
+  /* transiciones                                                   */
+  /* -------------------------------------------------------------- */
+
+  transitionTo(sceneId: string, type: TransitionType = 'fade', duration = 400) {
+    const st = getState();
+    if (sceneId === st.activeSceneId || !this.program) return;
+    if (type !== 'cut' && duration > 0 && this.ctx && this.snapshot) {
+      const sctx = this.snapshot.getContext('2d');
+      if (sctx) {
+        sctx.clearRect(0, 0, this.snapshot.width, this.snapshot.height);
+        sctx.drawImage(this.program, 0, 0);
+        this.transition = { start: performance.now(), duration, type };
+      }
+    } else {
+      this.transition = null;
+    }
+    const previous = st.activeSceneId;
+    setActiveScene(sceneId);
+    if (st.studioMode) setPreviewScene(previous);
+  }
+
+  /* -------------------------------------------------------------- */
+  /* salidas                                                        */
+  /* -------------------------------------------------------------- */
+
+  private buildOutputStream(): MediaStream | null {
+    if (!this.program || !this.dest) return null;
+    const captured = this.program.captureStream(getState().output.fps);
+    const tracks: MediaStreamTrack[] = [...captured.getVideoTracks()];
+    const audioTrack = this.dest.stream.getAudioTracks()[0];
+    if (audioTrack) tracks.push(audioTrack);
+    return new MediaStream(tracks);
+  }
+
+  private stopVideo(stream: MediaStream | null) {
+    stream?.getVideoTracks().forEach((track) => track.stop());
+  }
+
+  recordElapsed(): number {
+    return this.recording ? Date.now() - this.recordStartedAt : 0;
+  }
+
+  streamElapsed(): number {
+    return this.streaming ? Date.now() - this.streamStartedAt : 0;
+  }
+
+  private makeRecorder(stream: MediaStream, format: RecorderFormat, bitrateKbps: number): MediaRecorder {
+    const options: MediaRecorderOptions = {
+      mimeType: format.mime,
+      videoBitsPerSecond: Math.max(300, bitrateKbps) * 1000,
+      audioBitsPerSecond: 160000,
+    };
+    try {
+      return new MediaRecorder(stream, options);
+    } catch {
+      return new MediaRecorder(stream, { mimeType: format.mime });
+    }
+  }
+
+  async startRecording(): Promise<{ ok: boolean; error?: string }> {
+    if (this.recording) return { ok: false, error: 'Ya se está grabando' };
+    this.ensureAudio();
+    if (!this.dest) return { ok: false, error: 'El motor de audio no está disponible' };
+    const st = getState();
+    const probe = await window.atelier.encoder.probe();
+    const format = pickRecorderFormat(probe.available);
+    const suggested = `atelier-${fileStamp()}.${probe.available ? format.ext : 'webm'}`;
+    const target = await window.atelier.dialog.saveRecording(suggested);
+    if (!target) return { ok: false, error: 'cancelado' };
+
+    const stream = this.buildOutputStream();
+    if (!stream || !stream.getVideoTracks().length) {
+      return { ok: false, error: 'No se pudo capturar la salida de video' };
+    }
+
+    if (probe.available) {
+      const res = await window.atelier.encoder.start({
+        target: 'record',
+        codec: format.codec,
+        inputFormat: format.inputFormat,
+        outputPath: target,
+      });
+      if (!res.ok) {
+        this.stopVideo(stream);
+        return { ok: false, error: res.error || 'ffmpeg no pudo iniciar' };
+      }
+      this.recordUsesFfmpeg = true;
+    } else {
+      if (format.ext !== 'webm') {
+        addLog('warn', 'ffmpeg no está disponible: se grabará en WebM sin recodificar');
+      }
+      this.recordUsesFfmpeg = false;
+      this.chunks = [];
+    }
+
+    this.recordStream = stream;
+    const recorder = this.makeRecorder(stream, format, st.output.bitrateKbps);
+    recorder.ondataavailable = async (event) => {
+      if (!event.data.size) return;
+      if (this.recordUsesFfmpeg) {
+        window.atelier.encoder.write('record', await event.data.arrayBuffer());
+      } else {
+        this.chunks.push(event.data);
+      }
+    };
+    recorder.start(1000);
+
+    this.recorder = recorder;
+    this.recordFormat = format;
+    this.recordPath = target;
+    this.recording = true;
+    this.recordStartedAt = Date.now();
+    this.lastError = null;
+    addLog('ok', `Grabando en ${target}`);
+    return { ok: true };
+  }
+
+  async stopRecording(): Promise<{ ok: boolean; path?: string; error?: string }> {
+    const recorder = this.recorder;
+    if (!recorder) return { ok: false, error: 'No se está grabando' };
+    const path = this.recordPath;
+    await new Promise<void>((resolve) => {
+      recorder.onstop = () => resolve();
+      try {
+        recorder.stop();
+      } catch {
+        resolve();
+      }
+    });
+    this.recorder = null;
+    this.recording = false;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+
+    if (this.recordUsesFfmpeg) {
+      const result = await window.atelier.encoder.stop('record');
+      this.stopVideo(this.recordStream);
+      this.recordStream = null;
+      if (result.ok) {
+        addLog('ok', `Grabación guardada: ${path}`);
+        return { ok: true, path: path || undefined };
+      }
+      addLog('error', `ffmpeg terminó con código ${result.code}. ${result.stderr.slice(-240)}`);
+      return { ok: false, path: path || undefined, error: result.stderr.slice(-240) };
+    }
+
+    this.stopVideo(this.recordStream);
+    this.recordStream = null;
+    if (!path) return { ok: false, error: 'Sin ruta de destino' };
+    const blob = new Blob(this.chunks, { type: 'video/webm' });
+    this.chunks = [];
+    const buffer = await blob.arrayBuffer();
+    const result = await window.atelier.file.write(path, buffer);
+    if (result.ok) {
+      addLog('ok', `Grabación guardada: ${path}`);
+      return { ok: true, path };
+    }
+    addLog('error', `No se pudo guardar: ${result.error}`);
+    return { ok: false, error: result.error };
+  }
+
+  async startStreaming(): Promise<{ ok: boolean; error?: string }> {
+    if (this.streaming) return { ok: false, error: 'Ya se está transmitiendo' };
+    const st = getState();
+    if (!st.stream.url.trim()) return { ok: false, error: 'Configura la URL RTMP en Ajustes' };
+    const probe = await window.atelier.encoder.probe();
+    if (!probe.available) {
+      return { ok: false, error: 'Se requiere ffmpeg para transmitir. Revisa Ajustes → Diagnóstico.' };
+    }
+    this.ensureAudio();
+    if (!this.dest) return { ok: false, error: 'El motor de audio no está disponible' };
+    const format = pickRecorderFormat(true);
+    const rtmpUrl = buildRtmpUrl(st.stream.url, st.stream.key);
+
+    const started = await window.atelier.encoder.start({
+      target: 'stream',
+      codec: format.codec,
+      inputFormat: format.inputFormat,
+      rtmpUrl,
+      bitrateKbps: st.output.bitrateKbps,
+    });
+    if (!started.ok) return { ok: false, error: started.error || 'ffmpeg no pudo iniciar' };
+
+    const stream = this.buildOutputStream();
+    if (!stream || !stream.getVideoTracks().length) {
+      await window.atelier.encoder.stop('stream');
+      return { ok: false, error: 'No se pudo capturar la salida de video' };
+    }
+
+    this.streamStream = stream;
+    const recorder = this.makeRecorder(stream, format, st.output.bitrateKbps);
+    recorder.ondataavailable = async (event) => {
+      if (!event.data.size) return;
+      window.atelier.encoder.write('stream', await event.data.arrayBuffer());
+    };
+    recorder.start(1000);
+
+    this.streamer = recorder;
+    this.streamFormat = format;
+    this.streaming = true;
+    this.streamStartedAt = Date.now();
+    this.lastError = null;
+    addLog('ok', `Transmitiendo a ${rtmpUrl.replace(/\/[^/]+$/, '/•••')} (${format.codec.toUpperCase()})`);
+    return { ok: true };
+  }
+
+  async stopStreaming(): Promise<{ ok: boolean; error?: string }> {
+    const recorder = this.streamer;
+    if (!recorder) return { ok: false, error: 'No se está transmitiendo' };
+    await new Promise<void>((resolve) => {
+      recorder.onstop = () => resolve();
+      try {
+        recorder.stop();
+      } catch {
+        resolve();
+      }
+    });
+    this.streamer = null;
+    this.streaming = false;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const result = await window.atelier.encoder.stop('stream');
+    this.stopVideo(this.streamStream);
+    this.streamStream = null;
+    if (result.ok) {
+      addLog('ok', 'Transmisión finalizada');
+      return { ok: true };
+    }
+    addLog('warn', `ffmpeg terminó con código ${result.code}. ${result.stderr.slice(-240)}`);
+    return { ok: false, error: result.stderr.slice(-240) };
+  }
+}
+
+export const engine = new StudioEngine();
+export { StudioEngine };

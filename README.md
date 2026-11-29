@@ -1,1 +1,223 @@
-# Atelier
+<div align="center">
+
+# ATELIER
+
+**Suite de emisión y continuidad para televisión, pensada para equipos modestos.**
+
+[![Electron](https://img.shields.io/badge/Electron-45-47848F?logo=electron&logoColor=white)](https://www.electronjs.org/)
+[![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](https://react.dev/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows&logoColor=white)](#requisitos)
+[![Licencia](https://img.shields.io/badge/licencia-MIT-3DA639)](LICENSE)
+
+[Funciones](#funciones) · [Capturas](#capturas) · [Instalación](#instalación) · [Desarrollo](#desarrollo) · [Arquitectura](#arquitectura) · [Roadmap](#roadmap)
+
+</div>
+
+![Pantalla principal de ATELIER](docs/capturas/01-estudio.png)
+
+ATELIER es una suite de emisión de escritorio para televisoras: realza escenas, mezcla audio, graba y transmite, y automatiza lo que en un canal no puede depender de una persona: **la tanda publicitaria y la continuidad del programa**.
+
+No es otro OBS. Está pensada para el operador de aire de una televisora: interfaz en español, escenas con PGM/PVW, una pestaña de anuncios que corta sola, importación de carpetas completas y un ejecutable portable que no requiere instalación, cuenta ni nube.
+
+- **Sin cuenta ni nube.** Todo se guarda en el equipo.
+- **Portable.** Un solo ejecutable; no instala servicios ni drivers.
+- **Bajo consumo.** Perfil 480p/24 fps para PC sin GPU, con decodificación solo de las fuentes al aire.
+- **Automatización de canal.** Tanda automática, parrilla con tiempos y playlist por carpeta.
+
+## Funciones
+
+### Realización
+
+- Escenas ilimitadas y **modo estudio** con programa (PGM) y previsualización (PVW).
+- Transiciones de corte, fundido, deslizar y barrido, con duración configurable.
+- Capas con posición, tamaño, opacidad y rotación; se mueven directamente sobre el monitor de programa.
+- Nueve tipos de fuente: cámara, pantalla/ventana, video, audio, imagen, texto/cintillo, color sólido, secuencia IP MJPEG y lista de reproducción.
+- Multivista vivo con programa, previsualización y todas las fuentes de la escena.
+
+### Publicidad automática
+
+- Se elige una **carpeta de anuncios** y ATELIER la escanea en orden natural.
+- Cada N minutos pausa el programa, emite los spots en orden aleatorio y **vuelve al video donde quedó**, sin intervención humana.
+- Tope de spots por tanda, duración máxima de tanda y rótulo `PUBLICIDAD` opcional.
+- La tanda entra en la señal: queda en la grabación y en la transmisión.
+- Si un anuncio no abre, se saltea; si se agota la cola o el programa cambia de escena, la tanda se cierra sola.
+
+### Continuidad
+
+- Importación de **carpetas completas** en dos modos: lista de reproducción (un solo decodificador, recomendado para equipos antiguos) o fuentes individuales ocultas.
+- Avance y salto manual dentro de la lista.
+- Parrilla con bloques y duración que avanza automáticamente.
+
+### Audio
+
+- Mezclador por fuente con fader, silencio y medidor en tiempo real.
+- Master con medidor y monitoreo por parlantes independiente de la salida.
+- Audio de todas las fuentes activas se suma a la grabación y a la transmisión.
+
+### Salidas
+
+- Grabación local en MP4, MKV o WebM, con ffmpeg incluido.
+- Transmisión RTMP (YouTube, Twitch, Facebook, Nginx/Wowza o cualquier servidor propio).
+- Grabar y transmitir a la vez, de forma independiente.
+
+### Rendimiento
+
+- Perfiles de salida **Legado** (854×480 · 24 fps), **Estándar** (1280×720 · 30 fps) y **Alta definición** (1920×1080 · 30 fps).
+- Las fuentes visuales ocultas y las de escenas que no están al aire no crean decodificador.
+- Composición en Canvas 2D: funciona sin GPU dedicada.
+
+## Capturas
+
+| Anuncios automáticos | Ajustes de producción |
+| --- | --- |
+| ![Pestaña Anuncios](docs/capturas/02-anuncios.png) | ![Ajustes](docs/capturas/03-ajustes.png) |
+
+| Control de transmisión | Estudio en vivo |
+| --- | --- |
+| ![Transmitir](docs/capturas/04-transmitir.png) | ![Estudio](docs/capturas/01-estudio.png) |
+
+## Instalación
+
+### Ejecutable portable
+
+El repositorio contiene el código fuente. El ejecutable se genera localmente:
+
+```bash
+npm install
+npm run pack
+```
+
+El resultado queda en `release/ATELIER-<versión>-portable.exe`. Es un único archivo: se copia a la PC de aire y se ejecuta, sin instalación ni permisos de administrador.
+
+### Requisitos
+
+- Windows 10 u 11 de 64 bits.
+- 4 GB de RAM para 480p; 8 GB para 720p o más.
+- ffmpeg: se usa el binario incluido con la aplicación. Si se desea uno del sistema, se puede definir `ATELIER_FFMPEG` con la ruta al ejecutable.
+
+## Uso rápido
+
+1. **Escenas → + Fuente → Carpeta completa** para cargar un bloque de videos como lista, o elegir cámara, pantalla, video, texto y demás.
+2. Con **Modo estudio** activo, se prepara la siguiente escena en PVW y se manda al aire con **CORTE** o **TRANSICIÓN**.
+3. En **Anuncios**, se elige la carpeta de publicidad, el intervalo y el máximo por tanda. Con *Cortar a publicidad sin intervención* activo, la tanda entra sola; *Tanda ahora* la dispara a mano.
+4. En **Transmitir**, se pega el servidor RTMP y la clave, y se inicia la emisión.
+5. **Grabar** guarda la señal completa (incluida la tanda) en el equipo.
+
+## Desarrollo
+
+### Requisitos
+
+- Node.js 20.19+ o 22+
+- npm
+
+### Comandos
+
+```bash
+npm install       # dependencias
+npm run dev       # Vite + Electron con recarga en caliente
+npm run typecheck # TypeScript sin emitir
+npm run build     # typecheck + build de producción
+npm run start     # build + Electron
+npm run pack      # build + portable en release/
+```
+
+### Prueba de humo
+
+El proyecto incluye una prueba de integración que abre la aplicación real, genera videos de prueba con ffmpeg y ejercita el motor:
+
+```bash
+# Git Bash / macOS / Linux
+ATELIER_SMOKE=1 npx electron .
+
+# PowerShell
+$env:ATELIER_SMOKE=1; npx electron .
+```
+
+Verifica escaneo de carpetas, lista de reproducción, tanda publicitaria, dibujo del multivista, apertura de Ajustes/Transmitir/Anuncios, un anuncio ilegible y un cambio de escena con la tanda al aire. Termina con `SMOKE_OK` y código 0, o `SMOKE_FAIL`.
+
+## Arquitectura
+
+```text
+Fuentes (cámara, pantalla, video, imagen, texto, IP, lista)
+        │
+        ▼
+StudioEngine · composición Canvas 2D + mezcla WebAudio
+        │
+        ├─► monitor de programa, previsualización y multivista
+        │
+        └─► MediaRecorder ──► ffmpeg ──► MP4 / MKV / WebM
+                                   └──► RTMP
+```
+
+- **`electron/main.cjs`** — ventana, protocolo `atelier-media` (sirve archivos locales con soporte de *range*), diálogos, escaneo recursivo de carpetas, captura de escritorio, procesos de ffmpeg y configuración.
+- **`electron/preload.cjs`** — API mínima `window.atelier` con aislamiento de contexto.
+- **`src/engine/engine.ts`** — motor: handles por fuente, composición, audio, transiciones, multivista, grabación, transmisión y tanda publicitaria.
+- **`src/state/store.ts`** — estado inmutable, persistencia automática en JSON y acciones.
+- **`src/components/`** — interfaz React (escenas, monitores, mezclador, propiedades, parrilla, anuncios, ajustes y transmisión).
+- **`scripts/dev.mjs`** — arranque coordinado de Vite y Electron.
+
+```text
+ATELIER/
+├─ electron/          proceso principal y preload
+├─ src/
+│  ├─ components/     interfaz (React)
+│  ├─ engine/         composición, audio y salidas
+│  ├─ state/          estado, persistencia y parrilla
+│  ├─ styles.css
+│  └─ types.ts
+├─ scripts/           desarrollo y capturas
+├─ docs/capturas/     capturas usadas en este README
+├─ index.html
+├─ vite.config.ts
+└─ package.json
+```
+
+La configuración del proyecto se guarda en `%APPDATA%/ATELIER/atelier-config.json`; las grabaciones, por defecto, en la carpeta de videos del usuario.
+
+## Estado y limitaciones
+
+ATELIER está en desarrollo activo. Lo que hoy **no** hace:
+
+- Una sola salida RTMP, sin reconexión automática si se cae el enlace ni panel de estadísticas de bitrate.
+- Codificación por hardware (NVENC/QSV/AMF): se usa libx264 o el codificador del navegador.
+- Audio con una sola pista mezclada; sin limitador, compresor, puerta de ruido ni plugins VST.
+- Sin filtros de video, recorte de fuentes, fuente de navegador (HTML), NDI/SRT, replay ni cámara virtual.
+- Un solo proyecto a la vez y sin deshacer.
+- Soporte oficial solo para Windows; macOS y Linux no están probados.
+
+## Roadmap
+
+El plan de trabajo prioriza lo que evita salir del aire y lo que una televisora necesita para facturar emisión:
+
+1. **Confiabilidad** — vigilancia y reconexión de la transmisión, limitador/normalización de audio, slate de respaldo y registro de emisión (as-run log).
+2. **Rendimiento y operación** — codificación por hardware con fallback, atajos configurables y control remoto WebSocket, multivista con audímetros.
+3. **Diferenciación de canal** — tanda por reloj y pesos por campaña, cintillos con plantillas y cola de CG, filtros de audio y video básicos.
+
+## ATELIER frente a OBS Studio
+
+| | OBS Studio | ATELIER |
+| --- | --- | --- |
+| Tanda automática que pausa y reanuda el programa | ❌ | ✅ |
+| Importar una carpeta completa como fuente | ❌ | ✅ |
+| Parrilla con tiempos | ⚠️ plugin | ✅ |
+| Portable sin instalar | ⚠️ modo portable | ✅ |
+| Codificación por hardware, filtros, NDI, fuente web | ✅ | ❌ |
+
+OBS es un switcher genérico y maduro; ATELIER apunta a la continuidad de un canal. La comparación completa, con lo que falta y lo que conviene mejorar, está en la discusión del proyecto.
+
+## Contribuir
+
+Las contribuciones son bienvenidas. Antes de abrir un pull request:
+
+```bash
+npm run typecheck
+npm run build
+ATELIER_SMOKE=1 npx electron .
+```
+
+Se agradece mantener el estilo del código existente, la interfaz en español y los mensajes de la barra de estado claros para un operador de aire.
+
+## Licencia
+
+Distribuido bajo licencia MIT. Consulta [LICENSE](LICENSE).
