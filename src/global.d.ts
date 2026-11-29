@@ -4,6 +4,7 @@ import type {
   EncoderProbe,
   LogEntry,
   OutputSettings,
+  RemoteInfo,
   RundownItem,
   ScanResult,
   Scene,
@@ -68,6 +69,16 @@ declare global {
         stop: (id: string) => Promise<{ ok: boolean }>;
         smokeCount?: () => Promise<number>;
       };
+      remote: {
+        start: () => Promise<RemoteInfo & { ok?: boolean }>;
+        stop: () => Promise<{ ok: boolean }>;
+        info: () => Promise<RemoteInfo>;
+        push: (snapshot: Record<string, unknown>) => void;
+        onCommand: (handler: (cmd: string[]) => void) => () => void;
+      };
+      recording: {
+        autoPath: (suggested?: string) => Promise<string>;
+      };
       system: {
         info: () => Promise<SystemInfo>;
         stats: () => Promise<SystemStats>;
@@ -88,6 +99,7 @@ export type {
   EncoderProbe,
   LogEntry,
   OutputSettings,
+  RemoteInfo,
   RundownItem,
   Scene,
   Source,

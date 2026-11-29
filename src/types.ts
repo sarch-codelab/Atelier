@@ -185,6 +185,14 @@ export interface EncoderProbe {
   decklink: boolean;
 }
 
+export interface RemoteInfo {
+  running: boolean;
+  url: string | null;
+  token: string | null;
+  port: number | null;
+  error?: string;
+}
+
 export interface DesktopSource {
   id: string;
   name: string;

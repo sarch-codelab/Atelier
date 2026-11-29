@@ -2,19 +2,35 @@ import { useEffect, useState } from 'react';
 import { engine } from '../engine/engine';
 import { PROFILES, applyProfile, resetProject, setOutput } from '../state/store';
 import { useStore } from '../state/useStore';
-import type { EncoderProbe, OutputSettings, SystemInfo } from '../types';
+import type { EncoderProbe, OutputSettings, RemoteInfo, SystemInfo } from '../types';
 
 export function SettingsModal({ onClose }: { onClose: () => void }) {
   const state = useStore();
   const [probe, setProbe] = useState<EncoderProbe | null>(null);
   const [info, setInfo] = useState<SystemInfo | null>(null);
+  const [remote, setRemote] = useState<RemoteInfo | null>(null);
   const live = engine.recording || engine.streaming;
 
   useEffect(() => {
     if (!window.atelier) return;
     window.atelier.encoder.probe().then(setProbe).catch(() => setProbe(null));
     window.atelier.system.info().then(setInfo).catch(() => setInfo(null));
+    window.atelier.remote
+      ?.info()
+      .then(setRemote)
+      .catch(() => setRemote(null));
   }, []);
+
+  const toggleRemote = async () => {
+    if (!window.atelier?.remote) return;
+    if (remote?.running) {
+      await window.atelier.remote.stop();
+      setRemote(await window.atelier.remote.info());
+      return;
+    }
+    const started = await window.atelier.remote.start();
+    setRemote(started);
+  };
 
   const changeOutput = (patch: Partial<OutputSettings>) => {
     if (live) return;
@@ -186,6 +202,46 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
               />
               <span>Recodificar siempre (bitrate constante, más CPU/GPU)</span>
             </label>
+          </section>
+
+          <section>
+            <h3>Control remoto</h3>
+            <p className="hint">
+              Grabá y cambiá de escena desde el celular en la misma red Wi-Fi. La app sirve su propia página de control:
+              no necesita cuenta, nube ni internet.
+            </p>
+            <label className="switch">
+              <input type="checkbox" checked={!!remote?.running} onChange={toggleRemote} />
+              <span>Permitir control remoto en la red local</span>
+            </label>
+            {remote?.running && remote.url ? (
+              <>
+                <code className="diag-path">{remote.url}</code>
+                <div className="row-actions">
+                  <button
+                    className="btn btn-small"
+                    onClick={() => {
+                      if (remote.url) void navigator.clipboard.writeText(remote.url);
+                    }}
+                  >
+                    Copiar dirección
+                  </button>
+                  <button className="btn btn-small" onClick={() => setRemote(null)}>
+                    Ocultar
+                  </button>
+                </div>
+                <p className="hint">
+                  Abrí esa dirección en el celular, con la PC y el teléfono en la misma red. Si Windows pregunta por el
+                  firewall, permitir en redes privadas. La dirección cambia al reiniciar la app: volvé a activarlo.
+                </p>
+              </>
+            ) : (
+              <p className="hint">
+                Al activarlo aparece una dirección con token para tu teléfono. Una página web externa (por ejemplo un sitio
+                HTTPS) no puede conectarse a este servidor local por HTTP: usá la dirección que muestra la app.
+              </p>
+            )}
+            {remote?.error && <p className="hint warn">{remote.error}</p>}
           </section>
 
           <section>

@@ -25,6 +25,7 @@ No es otro OBS. Está pensada para el operador de aire de una televisora: interf
 - **Bajo consumo.** Perfil 480p/24 fps para PC sin GPU, con decodificación solo de las fuentes al aire.
 - **Automatización de canal.** Tanda automática, parrilla con tiempos y playlist por carpeta.
 - **Pensada para quedar al aire.** Reconexión automática, cartel de respaldo, limitador de audio y registro de emisión en CSV.
+- **Control remoto en la red.** Grabá y cambiá de escena desde el celular; la app sirve su propia página, sin nube.
 
 ## Funciones
 
@@ -84,6 +85,14 @@ No es otro OBS. Está pensada para el operador de aire de una televisora: interf
 - **Registro de emisión (as-run)**: CSV diario con cambios de escena, spots, tandas, grabaciones, transmisiones y cortes inesperados, pensado para facturación y control.
 - **Diagnóstico en vivo:** fps, frames perdidos durante grabación/transmisión, bitrate de subida, CPU y RAM.
 - **Atajos de operador:** `C` corte, `T` transición, `A` tanda, `R` grabar, `1–9` escenas.
+
+### Control remoto
+
+- Se activa en **Ajustes → Control remoto** y muestra una dirección con token para abrir en el celular.
+- Permite **empezar y detener la grabación**, cambiar de escena, lanzar o cortar la tanda y detener la transmisión, con estado y tiempo en vivo.
+- La grabación remota se guarda con nombre automático en `Videos/ATELIER`, sin diálogo en la PC.
+- Funciona con la PC y el teléfono en la misma red Wi-Fi; Windows puede pedir permiso de firewall la primera vez.
+- La página de control la sirve la propia app. Una web externa en HTTPS (por ejemplo Vercel) no puede llamar a un servidor local por HTTP: hay que abrir la dirección que muestra la app.
 
 ## Capturas
 
@@ -154,7 +163,7 @@ ATELIER_SMOKE=1 npx electron .
 $env:ATELIER_SMOKE=1; npx electron .
 ```
 
-Verifica escaneo de carpetas, lista de reproducción, tanda publicitaria, dibujo del multivista, apertura de Ajustes/Transmitir/Anuncios, un anuncio ilegible, un cambio de escena con la tanda al aire, la reconexión automática ante la caída de ffmpeg y el puente de señal profesional (ffmpeg → fMP4 local) con su cierre limpio. Termina con `SMOKE_OK` y código 0, o `SMOKE_FAIL`.
+Verifica escaneo de carpetas, lista de reproducción, tanda publicitaria, dibujo del multivista, apertura de Ajustes/Transmitir/Anuncios, un anuncio ilegible, un cambio de escena con la tanda al aire, la reconexión automática ante la caída de ffmpeg, el puente de señal profesional (ffmpeg → fMP4 local) y el control remoto (página, token, grabación y estado). Termina con `SMOKE_OK` y código 0, o `SMOKE_FAIL`.
 
 ## Arquitectura
 

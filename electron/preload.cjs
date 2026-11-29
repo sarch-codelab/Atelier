@@ -43,6 +43,20 @@ contextBridge.exposeInMainWorld('atelier', {
       ? { smokeCount: () => ipcRenderer.invoke('stream:count') }
       : {}),
   },
+  remote: {
+    start: () => ipcRenderer.invoke('remote:start'),
+    stop: () => ipcRenderer.invoke('remote:stop'),
+    info: () => ipcRenderer.invoke('remote:info'),
+    push: (snapshot) => ipcRenderer.send('remote:push', snapshot),
+    onCommand: (handler) => {
+      const listener = (_event, payload) => handler(payload);
+      ipcRenderer.on('remote:command', listener);
+      return () => ipcRenderer.removeListener('remote:command', listener);
+    },
+  },
+  recording: {
+    autoPath: (suggested) => ipcRenderer.invoke('recording:autoPath', suggested),
+  },
   system: {
     info: () => ipcRenderer.invoke('system:info'),
     stats: () => ipcRenderer.invoke('system:stats'),

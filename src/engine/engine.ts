@@ -1401,7 +1401,8 @@ class StudioEngine {
     }
   }
 
-  async startRecording(): Promise<{ ok: boolean; error?: string }> {
+  /** `automatic` evita el diálogo y guarda con nombre automático (control remoto). */
+  async startRecording(automatic = false): Promise<{ ok: boolean; error?: string }> {
     if (this.recording) return { ok: false, error: 'Ya se está grabando' };
     this.ensureAudio();
     if (!this.dest) return { ok: false, error: 'El motor de audio no está disponible' };
@@ -1409,7 +1410,9 @@ class StudioEngine {
     const probe = await window.atelier.encoder.probe();
     const format = pickRecorderFormat(probe.available);
     const suggested = `atelier-${fileStamp()}.${probe.available ? format.ext : 'webm'}`;
-    const target = await window.atelier.dialog.saveRecording(suggested);
+    const target = automatic
+      ? await window.atelier.recording.autoPath(suggested)
+      : await window.atelier.dialog.saveRecording(suggested);
     if (!target) return { ok: false, error: 'cancelado' };
 
     const stream = this.buildOutputStream();

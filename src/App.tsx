@@ -22,11 +22,72 @@ export default function App() {
     const unsubscribeLog = window.atelier?.onLog?.((payload) => {
       if (payload.kind === 'error') addLog('warn', payload.text);
     });
-    const timer = window.setInterval(() => setPulse((value) => value + 1), 1000);
+    const pushState = () => {
+      const current = getState();
+      window.atelier?.remote?.push?.({
+        recording: engine.recording,
+        recordSeconds: Math.round(engine.recordElapsed() / 1000),
+        recordingFile: engine.recordPath ? engine.recordPath.split(/[\\/]/).pop() : null,
+        streaming: engine.streaming,
+        retrying: engine.isStreamRetrying(),
+        adOnAir: engine.isAdOnAir(),
+        fps: Math.round(engine.fps),
+        scenes: current.scenes.map((scene) => ({
+          id: scene.id,
+          name: scene.name,
+          onAir: scene.id === current.activeSceneId,
+        })),
+        lastError: engine.lastError,
+      });
+    };
+    pushState();
+    const timer = window.setInterval(() => {
+      setPulse((value) => value + 1);
+      pushState();
+    }, 1000);
     return () => {
       unsubscribeLog?.();
       window.clearInterval(timer);
     };
+  }, []);
+
+  useEffect(() => {
+    const off = window.atelier?.remote?.onCommand?.((cmd) => {
+      const [action, arg] = cmd;
+      if (action === 'record-toggle') {
+        if (engine.recording) void engine.stopRecording();
+        else {
+          void engine.startRecording(true).then((result) => {
+            if (!result.ok && result.error) addLog('warn', `Control remoto: ${result.error}`);
+          });
+        }
+        return;
+      }
+      if (action === 'record-start') {
+        if (engine.recording) return;
+        void engine.startRecording(true).then((result) => {
+          if (!result.ok && result.error) addLog('warn', `Control remoto: ${result.error}`);
+        });
+        return;
+      }
+      if (action === 'record-stop') {
+        if (engine.recording) void engine.stopRecording();
+        return;
+      }
+      if (action === 'scene' && typeof arg === 'string') {
+        engine.transitionTo(arg, 'cut', 0);
+        return;
+      }
+      if (action === 'stream-stop') {
+        if (engine.streaming || engine.isStreamRetrying()) void engine.stopStreaming();
+        return;
+      }
+      if (action === 'ad-toggle') {
+        if (engine.isAdOnAir()) engine.stopAdBreak();
+        else void engine.startAdBreak();
+      }
+    });
+    return () => off?.();
   }, []);
 
   useEffect(() => {

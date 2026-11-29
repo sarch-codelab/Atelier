@@ -14,6 +14,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
 const http = require('node:http');
+const crypto = require('node:crypto');
 const { spawn, execFile, execFileSync } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 
@@ -336,6 +337,284 @@ ipcMain.handle('stream:start', async (_event, opts = {}) => {
 ipcMain.handle('stream:stop', async (_event, id) => ({ ok: stopLiveInput(String(id || '')) }));
 
 ipcMain.handle('stream:count', async () => liveInputs.size);
+
+/* ------------------------------------------------------------------ */
+/* control remoto por red local                                        */
+/* ------------------------------------------------------------------ */
+
+let remoteServer = null;
+let remoteToken = null;
+let remotePort = 0;
+let remoteState = {};
+
+function lanAddress() {
+  for (const list of Object.values(os.networkInterfaces())) {
+    for (const net of list || []) {
+      if (net.family === 'IPv4' && !net.internal) return net.address;
+    }
+  }
+  return '127.0.0.1';
+}
+
+function remoteInfo() {
+  return {
+    running: !!remoteServer,
+    url: remoteServer ? `http://${lanAddress()}:${remotePort}/?t=${remoteToken}` : null,
+    token: remoteToken,
+    port: remotePort || null,
+  };
+}
+
+function sendJson(res, status, body) {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'content-type, x-atelier-token',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  });
+  res.end(JSON.stringify(body));
+}
+
+function remotePage(token) {
+  return `<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#0b1622" />
+<title>ATELIER Remoto</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background:#070c12; color:#e8eef5; padding:20px 16px 40px; }
+  header { display:flex; justify-content:space-between; align-items:center; margin-bottom:18px; }
+  h1 { font-size:15px; letter-spacing:.14em; margin:0; color:#9fb3c8; font-weight:600; }
+  .dot { width:9px; height:9px; border-radius:50%; background:#4b5b6b; display:inline-block; margin-right:8px; }
+  .dot.on { background:#e94b4b; box-shadow:0 0 10px #e94b4b; }
+  .card { background:#0e1824; border:1px solid #1e2c3a; border-radius:14px; padding:16px; margin-bottom:14px; }
+  .status { display:flex; gap:18px; font-variant-numeric: tabular-nums; }
+  .status div span { display:block; font-size:11px; letter-spacing:.1em; color:#7f93a8; text-transform:uppercase; }
+  .status strong { font-size:21px; font-weight:600; }
+  button { font:inherit; border:0; border-radius:12px; padding:16px; width:100%; background:#1f2c3b; color:#e8eef5; font-weight:600; }
+  button.rec { background:#b3261e; color:#fff; font-size:17px; }
+  button.rec.on { background:#33414f; color:#ffb4a8; }
+  button.ghost { background:transparent; border:1px solid #26374a; color:#9fb3c8; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .scene { text-align:left; padding:14px; font-weight:500; }
+  .scene.on { outline:2px solid #e94b4b; background:#241417; }
+  .scene small { display:block; font-size:11px; color:#ff8f8f; margin-top:4px; font-weight:500; }
+  h2 { font-size:12px; letter-spacing:.12em; text-transform:uppercase; color:#7f93a8; margin:0 0 12px; }
+  .msg { min-height:18px; font-size:12px; color:#ffb4a8; margin-top:8px; }
+  .file { font-size:11px; color:#7f93a8; margin-top:10px; word-break:break-all; }
+</style>
+</head>
+<body>
+<header><h1><span class="dot" id="dot"></span>ATELIER · REMOTO</h1></header>
+<div class="card">
+  <div class="status">
+    <div><span>Programa</span><strong id="rec">—</strong></div>
+    <div><span>Grabación</span><strong id="elapsed">—</strong></div>
+    <div><span>Transmisión</span><strong id="live">—</strong></div>
+  </div>
+  <div class="file" id="file"></div>
+</div>
+<div class="card">
+  <button class="rec" id="recBtn">Grabar</button>
+  <div class="msg" id="msg"></div>
+</div>
+<div class="card">
+  <h2>Escenas</h2>
+  <div class="grid" id="scenes"></div>
+</div>
+<div class="card">
+  <button class="ghost" id="adBtn">Tanda publicitaria</button>
+  <button class="ghost" id="streamBtn" style="margin-top:10px">Detener transmisión</button>
+</div>
+<script>
+var TOKEN = ${JSON.stringify(token)};
+var state = {};
+var msgTimer = 0;
+function el(id){ return document.getElementById(id); }
+function api(path, opts){
+  var sep = path.indexOf('?') >= 0 ? '&' : '?';
+  return fetch(path + sep + 't=' + encodeURIComponent(TOKEN), opts || {});
+}
+function fmt(sec){
+  sec = Math.max(0, Math.round(sec || 0));
+  var h = Math.floor(sec/3600), m = Math.floor((sec%3600)/60), s = sec%60;
+  return (h ? h + ':' : '') + String(m).padStart(2,'0') + ':' + String(s).padStart(2,'0');
+}
+function say(text){
+  el('msg').textContent = text || '';
+  clearTimeout(msgTimer);
+  msgTimer = setTimeout(function(){ el('msg').textContent = ''; }, 4000);
+}
+function send(){
+  var args = Array.prototype.slice.call(arguments);
+  api('/api/cmd', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ cmd: args }) })
+    .then(function(r){ return r.json(); })
+    .then(function(res){ if (!res.ok) say(res.error || 'No se pudo ejecutar'); refresh(); })
+    .catch(function(){ say('Sin conexión con ATELIER'); });
+}
+function render(){
+  var rec = !!state.recording;
+  el('dot').className = 'dot' + (rec || state.streaming ? ' on' : '');
+  el('rec').textContent = rec ? 'GRABANDO' : (state.streaming ? 'AL AIRE' : 'DETENIDO');
+  el('elapsed').textContent = rec ? fmt(state.recordSeconds) : '—';
+  el('live').textContent = state.streaming ? (state.retrying ? 'RECONECTANDO' : 'AL AIRE') : '—';
+  el('file').textContent = state.recordingFile || '';
+  var btn = el('recBtn');
+  btn.textContent = rec ? 'Detener grabación' : 'Empezar a grabar';
+  btn.className = 'rec' + (rec ? ' on' : '');
+  el('adBtn').textContent = state.adOnAir ? 'Detener tanda' : 'Tanda publicitaria';
+  var box = el('scenes');
+  var scenes = state.scenes || [];
+  var sig = scenes.map(function(s){ return s.id + ':' + s.onAir + ':' + s.name; }).join('|');
+  if (box.getAttribute('data-sig') !== sig) {
+    box.setAttribute('data-sig', sig);
+    box.innerHTML = '';
+    scenes.forEach(function(scene){
+      var b = document.createElement('button');
+      b.className = 'scene' + (scene.onAir ? ' on' : '');
+      b.appendChild(document.createTextNode(scene.name));
+      if (scene.onAir) { var small = document.createElement('small'); small.textContent = 'AL AIRE'; b.appendChild(small); }
+      b.onclick = function(){ send('scene', scene.id); };
+      box.appendChild(b);
+    });
+  }
+}
+function refresh(){
+  api('/api/state').then(function(r){ return r.json(); }).then(function(data){ state = data || {}; render(); }).catch(function(){ });
+}
+el('recBtn').onclick = function(){ send(state.recording ? 'record-stop' : 'record-start'); };
+el('adBtn').onclick = function(){ send('ad-toggle'); };
+el('streamBtn').onclick = function(){ send('stream-stop'); };
+refresh();
+setInterval(refresh, 1200);
+</script>
+</body>
+</html>`;
+}
+
+function handleRemoteRequest(req, res) {
+  const url = new URL(req.url || '/', 'http://127.0.0.1');
+  if (req.method === 'OPTIONS') {
+    sendJson(res, 204, {});
+    return;
+  }
+  if (url.pathname === '/' || url.pathname === '/index.html') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(remotePage(remoteToken));
+    return;
+  }
+  const given = url.searchParams.get('t') || req.headers['x-atelier-token'];
+  if (given !== remoteToken) {
+    sendJson(res, 401, { ok: false, error: 'Token inválido' });
+    return;
+  }
+  if (url.pathname === '/api/state') {
+    sendJson(res, 200, remoteState || {});
+    return;
+  }
+  if (url.pathname === '/api/cmd' && req.method === 'POST') {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+      if (body.length > 8192) req.destroy();
+    });
+    req.on('end', () => {
+      let payload = {};
+      try {
+        payload = JSON.parse(body || '{}');
+      } catch {
+        /* comando invalido */
+      }
+      const cmd = Array.isArray(payload.cmd)
+        ? payload.cmd.filter((part) => typeof part === 'string').slice(0, 2)
+        : [];
+      if (!cmd.length) {
+        sendJson(res, 400, { ok: false, error: 'Comando vacío' });
+        return;
+      }
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('remote:command', cmd);
+        sendJson(res, 200, { ok: true });
+      } else {
+        sendJson(res, 503, { ok: false, error: 'La aplicación no está abierta' });
+      }
+    });
+    return;
+  }
+  sendJson(res, 404, { ok: false, error: 'No encontrado' });
+}
+
+ipcMain.handle('remote:start', async () => {
+  if (remoteServer) return { ok: true, ...remoteInfo() };
+  remoteToken = crypto.randomBytes(12).toString('hex');
+  const server = http.createServer(handleRemoteRequest);
+  const ports = [8420, 8421, 8422, 8423, 0];
+  for (const port of ports) {
+    try {
+      await new Promise((resolve, reject) => {
+        const onError = (err) => {
+          server.removeListener('listening', onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          server.removeListener('error', onError);
+          resolve();
+        };
+        server.once('error', onError);
+        server.once('listening', onListening);
+        server.listen(port, '0.0.0.0');
+      });
+      break;
+    } catch {
+      if (port === 0) {
+        remoteToken = null;
+        return { running: false, url: null, token: null, port: null, error: 'No se pudo abrir el puerto de control' };
+      }
+    }
+  }
+  remoteServer = server;
+  remotePort = server.address().port;
+  server.on('close', () => {
+    if (remoteServer === server) {
+      remoteServer = null;
+      remoteToken = null;
+      remotePort = 0;
+    }
+  });
+  return { ok: true, ...remoteInfo() };
+});
+
+ipcMain.handle('remote:stop', async () => {
+  if (remoteServer) {
+    await new Promise((resolve) => remoteServer.close(() => resolve()));
+  }
+  remoteServer = null;
+  remoteToken = null;
+  remotePort = 0;
+  return { ok: true };
+});
+
+ipcMain.handle('remote:info', async () => remoteInfo());
+
+ipcMain.on('remote:push', (_event, snapshot) => {
+  remoteState = snapshot && typeof snapshot === 'object' ? snapshot : {};
+});
+
+ipcMain.handle('recording:autoPath', async (_event, suggested) => {
+  const ext = path.extname(String(suggested || '')) || '.mp4';
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  let target = path.join(recordingsDir(), `atelier-${stamp}${ext}`);
+  let n = 2;
+  while (fs.existsSync(target)) {
+    target = path.join(recordingsDir(), `atelier-${stamp}-${n}${ext}`);
+    n += 1;
+  }
+  return target;
+});
 
 function buildEncoderArgs(opts) {
   const inputFormat = opts.inputFormat === 'matroska' ? 'matroska' : 'webm';
@@ -800,7 +1079,7 @@ function createWindow() {
           const step = (label) => console.log('[probe] ' + label);
           const api = window.__atelierSmoke || null;
           step(api ? 'api' : 'sin api');
-          const ads = { scanned: -1, playlist: false, onAir: false, painted: 0, cleared: null, brokenStart: null, brokenRecovered: null, brokenSeconds: null, sceneChangeOnAir: null, sceneChangeClean: null, streamStart: null, streamRetrying: null, streamStopped: null, streamBridge: null, streamBridgeStopped: null };
+          const ads = { scanned: -1, playlist: false, onAir: false, painted: 0, cleared: null, brokenStart: null, brokenRecovered: null, brokenSeconds: null, sceneChangeOnAir: null, sceneChangeClean: null, streamStart: null, streamRetrying: null, streamStopped: null, streamBridge: null, streamBridgeStopped: null, remoteStart: null, remotePage: null, remoteAuth: null, remoteRecord: null, remoteState: null, remoteRecordStopped: null };
           if (api) {
             // Higiene: quita fuentes de pruebas anteriores que hayan quedado guardadas.
             for (const scene of api.getState().scenes) {
@@ -934,6 +1213,36 @@ function createWindow() {
             await new Promise((resolve) => setTimeout(resolve, 1200));
             ads.streamBridgeStopped = (await window.atelier.stream.smokeCount()) === 0;
             step('stream-cleaned');
+
+            // Control remoto: la app sirve su pagina y acepta comandos con token.
+            const remote = await window.atelier.remote.start();
+            ads.remoteStart = !!remote.ok && !!remote.url;
+            const remoteBase = 'http://127.0.0.1:' + remote.port;
+            ads.remotePage = await fetch(remoteBase + '/')
+              .then((response) => response.text())
+              .then((html) => html.indexOf('ATELIER · REMOTO') >= 0)
+              .catch(() => false);
+            const remoteToken = new URL(remote.url).searchParams.get('t');
+            const remoteCmd = (cmd) =>
+              fetch(remoteBase + '/api/cmd?t=' + remoteToken, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ cmd }),
+              }).then((response) => response.ok);
+            ads.remoteAuth = await fetch(remoteBase + '/api/state?t=malo').then((response) => response.status === 401);
+            await remoteCmd(['record-start']);
+            await new Promise((resolve) => setTimeout(resolve, 2500));
+            ads.remoteRecord = api.engine.recording;
+            const remoteElapsed = await fetch(remoteBase + '/api/state?t=' + remoteToken)
+              .then((response) => response.json())
+              .then((data) => data.recordSeconds || 0)
+              .catch(() => -1);
+            ads.remoteState = remoteElapsed > 0;
+            await remoteCmd(['record-stop']);
+            await new Promise((resolve) => setTimeout(resolve, 2200));
+            ads.remoteRecordStopped = !api.engine.recording;
+            await window.atelier.remote.stop();
+            step('remote');
 
             api.removeSource(sceneId, playlist.id);
             api.setAds(original);
@@ -1100,6 +1409,14 @@ app.whenReady().then(async () => {
 });
 
 app.on('window-all-closed', () => {
+  if (remoteServer) {
+    try {
+      remoteServer.close();
+    } catch {
+      /* ignore */
+    }
+    remoteServer = null;
+  }
   for (const id of [...liveInputs.keys()]) stopLiveInput(id);
   for (const session of encoders.values()) {
     try {
