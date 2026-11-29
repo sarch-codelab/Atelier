@@ -1,4 +1,4 @@
-import type { Scene, Source, TransitionType } from '../types';
+import type { Scene, Source, SourceKind, TransitionType } from '../types';
 import { addLog, getState, setActiveScene, setAdRuntime, setPreviewScene, subscribe } from '../state/store';
 import { buildRtmpUrl, fileStamp, mediaUrl, pickRecorderFormat, type RecorderFormat } from './media';
 
@@ -36,6 +36,17 @@ function drawable(el: HTMLVideoElement | HTMLImageElement | undefined) {
   return el.complete && el.naturalWidth > 0;
 }
 
+const VISUAL_KINDS: SourceKind[] = ['media', 'playlist', 'image', 'camera', 'display', 'mjpeg'];
+
+/** Limitador de picos: umbral fijo, ratio alto y ataque rapido. */
+function applyLimiter(node: DynamicsCompressorNode, enabled: boolean) {
+  node.threshold.value = enabled ? -3 : 0;
+  node.knee.value = 0;
+  node.ratio.value = enabled ? 20 : 1;
+  node.attack.value = 0.003;
+  node.release.value = 0.25;
+}
+
 class StudioEngine {
   program: HTMLCanvasElement | null = null;
   fps = 0;
@@ -60,6 +71,11 @@ class StudioEngine {
   private masterAnalyser: AnalyserNode | null = null;
   private masterBuf: Uint8Array<ArrayBuffer> | null = null;
   private masterMeter = 0;
+  private limiter: DynamicsCompressorNode | null = null;
+  private normalizer: GainNode | null = null;
+  private normTicker: number | undefined;
+  /** Marca la ultima vez que una fuente visual del programa tuvo imagen. */
+  private lastSignalAt = 0;
   private snapshot: HTMLCanvasElement | null = null;
   private transition: { start: number; duration: number; type: TransitionType } | null = null;
   private raf = 0;
@@ -76,6 +92,13 @@ class StudioEngine {
   private streamFormat: RecorderFormat | null = null;
   private recordStream: MediaStream | null = null;
   private streamStream: MediaStream | null = null;
+  private streamMonitor: number | undefined;
+  private streamBytes = 0;
+  private streamKbpsValue = 0;
+  private streamWanted = false;
+  private streamRetry = 0;
+  private streamRetryTimer: number | undefined;
+  private encoderExitBound = false;
 
   /* tanda publicitaria automatica */
   private adTicker: number | undefined;
@@ -107,15 +130,21 @@ class StudioEngine {
       this.unsubscribe = subscribe(() => this.sync());
       window.addEventListener('pointerdown', this.resumeAudio, true);
     }
+    this.lastSignalAt = performance.now();
     this.sync();
     this.startLoop();
     this.startAdTicker();
+    this.startNormalizer();
+    this.bindEncoderExit();
   }
 
   detach() {
     if (this.raf) cancelAnimationFrame(this.raf);
     this.raf = 0;
     this.stopAdTicker();
+    this.stopNormalizer();
+    this.stopStreamMonitor();
+    window.clearTimeout(this.streamRetryTimer);
     this.adPlaying = false;
     this.adSwitching = false;
     this.pausedProgram = null;
@@ -152,7 +181,13 @@ class StudioEngine {
       this.masterBuf = new Uint8Array(new ArrayBuffer(this.masterAnalyser.fftSize));
       this.monitor = audio.createGain();
       this.dest = audio.createMediaStreamDestination();
-      this.master.connect(this.masterAnalyser);
+      this.normalizer = audio.createGain();
+      this.limiter = audio.createDynamicsCompressor();
+      applyLimiter(this.limiter, getState().output.limiter);
+      // master -> nivelador -> limitador -> medidor/parlantes/salida
+      this.master.connect(this.normalizer);
+      this.normalizer.connect(this.limiter);
+      this.limiter.connect(this.masterAnalyser);
       this.masterAnalyser.connect(this.monitor);
       this.monitor.connect(audio.destination);
       this.masterAnalyser.connect(this.dest);
@@ -309,6 +344,7 @@ class StudioEngine {
       const want = st.output.monitorAudio ? 1 : 0;
       if (Math.abs(this.monitor.gain.value - want) > 0.01) this.monitor.gain.value = want;
     }
+    if (this.limiter) applyLimiter(this.limiter, st.output.limiter);
   }
 
   private async createFor(source: Source, key: string) {
@@ -714,6 +750,16 @@ class StudioEngine {
       }
     }
 
+    // Sin imagen al aire: se muestra un cartel en vez de negro (respaldo de senal).
+    const visual = (scene?.sources || []).filter(
+      (source) => source.visible && VISUAL_KINDS.includes(source.kind),
+    );
+    const hasSignal = visual.some((source) => this.hasSignal(source));
+    if (hasSignal && visual.length > 0) this.lastSignalAt = now;
+    if (!this.adPlaying && visual.length > 0 && !hasSignal && now - this.lastSignalAt > 2500) {
+      this.drawSlate(ctx, w, h, scene?.name || 'PROGRAMA');
+    }
+
     if (this.transition && this.snapshot) {
       const p = Math.min(1, (now - this.transition.start) / Math.max(1, this.transition.duration));
       const ease = p * p * (3 - 2 * p);
@@ -934,6 +980,7 @@ class StudioEngine {
       breaks: st.adRuntime.breaks + 1,
     });
     addLog('ok', `Tanda publicitaria al aire: ${this.adQueue.length} anuncios`);
+    this.asrun('TANDA', `inicio · ${this.adQueue.length} spot(s)`);
     return { ok: true };
   }
 
@@ -976,6 +1023,7 @@ class StudioEngine {
     }
     video.src = mediaUrl(path);
     setAdRuntime({ current: this.adLabel(path) });
+    this.asrun('SPOT', this.adLabel(path));
     try {
       await video.play();
       this.adFailures = 0;
@@ -1043,6 +1091,7 @@ class StudioEngine {
       nextInSec: Math.round(getState().ads.intervalMin * 60),
     });
     addLog('info', `Tanda publicitaria finalizada (${reason})`);
+    this.asrun('TANDA', `fin (${reason})`);
     return { ok: true };
   }
 
@@ -1075,6 +1124,189 @@ class StudioEngine {
   }
 
   /* -------------------------------------------------------------- */
+  /* respaldo de senal, diagnostico y registro de emision           */
+  /* -------------------------------------------------------------- */
+
+  streamBitrateKbps(): number {
+    return this.streamKbpsValue;
+  }
+
+  isStreamRetrying(): boolean {
+    return this.streamWanted && !this.streaming;
+  }
+
+  cancelStreamRetry() {
+    this.streamWanted = false;
+    window.clearTimeout(this.streamRetryTimer);
+    this.streamRetry = 0;
+  }
+
+  private hasSignal(source: Source): boolean {
+    const handle = this.handles.get(source.id);
+    if (!handle) return false;
+    if (handle.video) return drawable(handle.video);
+    if (handle.image) return drawable(handle.image);
+    return !!handle.stream;
+  }
+
+  /** Cartel de respaldo cuando ninguna fuente visual del programa tiene imagen. */
+  private drawSlate(ctx: CanvasRenderingContext2D, w: number, h: number, sceneName: string) {
+    ctx.save();
+    ctx.fillStyle = '#05070a';
+    ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = '#c8102e';
+    ctx.fillRect(0, h * 0.2, w, Math.max(6, Math.round(h * 0.012)));
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#e7edf5';
+    ctx.font = `800 ${Math.round(h * 0.085)}px Inter, Segoe UI, Arial, sans-serif`;
+    ctx.fillText('SIN SEÑAL', w / 2, h * 0.46);
+    ctx.fillStyle = '#8aa0b8';
+    ctx.font = `500 ${Math.round(h * 0.028)}px Inter, Segoe UI, Arial, sans-serif`;
+    ctx.fillText(sceneName.toUpperCase(), w / 2, h * 0.56);
+    ctx.font = `500 ${Math.round(h * 0.022)}px Inter, Segoe UI, Arial, sans-serif`;
+    ctx.fillText('ATELIER · comprobá la fuente al aire', w / 2, h * 0.63);
+    const now = new Date();
+    const pad = (value: number) => String(value).padStart(2, '0');
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#5f7186';
+    ctx.fillText(
+      `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`,
+      w - w * 0.03,
+      h - h * 0.05,
+    );
+    ctx.restore();
+  }
+
+  /** Agrega una linea al CSV de registro de emision. */
+  private asrun(type: string, detail = '') {
+    try {
+      void window.atelier?.asrun?.append({ type, detail }).catch(() => {});
+    } catch {
+      /* la app puede correr sin registro */
+    }
+  }
+
+  /** Nivelacion lenta del master hacia un nivel de referencia. */
+  private startNormalizer() {
+    if (this.normTicker) return;
+    this.normTicker = window.setInterval(() => {
+      const gain = this.normalizer?.gain;
+      if (!this.normalizer || !gain || !this.audio) return;
+      if (!getState().output.normalizeAudio) {
+        if (Math.abs(gain.value - 1) > 0.01) gain.value = 1;
+        return;
+      }
+      const level = this.masterMeter;
+      if (level < 0.02) return;
+      const target = 0.55;
+      let next = gain.value;
+      if (level > target * 1.25) next *= 0.97;
+      else if (level < target * 0.55) next *= 1.02;
+      next = Math.max(0.25, Math.min(3, next));
+      if (Math.abs(next - gain.value) > 0.001) gain.value = next;
+    }, 500);
+  }
+
+  private stopNormalizer() {
+    if (this.normTicker) window.clearInterval(this.normTicker);
+    this.normTicker = undefined;
+  }
+
+  private bindEncoderExit() {
+    if (this.encoderExitBound) return;
+    const api = window.atelier?.encoder;
+    if (!api || typeof api.onExit !== 'function') return;
+    this.encoderExitBound = true;
+    api.onExit((payload) => this.handleEncoderExit(payload));
+  }
+
+  private handleEncoderExit(payload: { target: 'record' | 'stream'; code: number }) {
+    if (payload.target === 'record') {
+      if (!this.recording) return;
+      this.recording = false;
+      const path = this.recordPath;
+      this.recordPath = null;
+      this.teardownRecorder();
+      addLog('error', `La grabación se interrumpió (ffmpeg ${payload.code}). Puede quedar truncada.`);
+      this.asrun('GRABACION', `interrumpida (ffmpeg ${payload.code})${path ? ` · ${path}` : ''}`);
+      return;
+    }
+    if (!this.streaming) return;
+    this.streaming = false;
+    this.stopStreamMonitor();
+    this.teardownStreamer();
+    addLog('error', `Se cortó la transmisión (ffmpeg ${payload.code})`);
+    this.asrun('TRANSMISION', `corte inesperado (ffmpeg ${payload.code})`);
+    this.scheduleStreamRetry();
+  }
+
+  private teardownRecorder() {
+    const recorder = this.recorder;
+    this.recorder = null;
+    if (recorder) {
+      try {
+        recorder.stop();
+      } catch {
+        /* ya detenido */
+      }
+    }
+    this.stopVideo(this.recordStream);
+    this.recordStream = null;
+  }
+
+  private teardownStreamer() {
+    const recorder = this.streamer;
+    this.streamer = null;
+    if (recorder) {
+      try {
+        recorder.stop();
+      } catch {
+        /* ya detenido */
+      }
+    }
+    this.stopVideo(this.streamStream);
+    this.streamStream = null;
+  }
+
+  private scheduleStreamRetry() {
+    window.clearTimeout(this.streamRetryTimer);
+    if (!this.streamWanted) return;
+    if (this.streamRetry >= 3) {
+      this.streamWanted = false;
+      addLog('error', 'No se pudo reconectar la transmisión después de 3 intentos');
+      this.asrun('TRANSMISION', 'reconexión agotada');
+      return;
+    }
+    this.streamRetry += 1;
+    const delay = 3000 * this.streamRetry;
+    addLog('warn', `Reintentando transmisión en ${delay / 1000}s (intento ${this.streamRetry}/3)`);
+    this.streamRetryTimer = window.setTimeout(() => {
+      if (!this.streamWanted || this.streaming) return;
+      void this.startStreaming(true);
+    }, delay);
+  }
+
+  private startStreamMonitor() {
+    this.stopStreamMonitor();
+    let lastBytes = this.streamBytes;
+    let lastAt = Date.now();
+    this.streamMonitor = window.setInterval(() => {
+      const now = Date.now();
+      const elapsed = Math.max(1, now - lastAt);
+      this.streamKbpsValue = Math.max(0, Math.round(((this.streamBytes - lastBytes) * 8) / elapsed));
+      lastBytes = this.streamBytes;
+      lastAt = now;
+    }, 1000);
+  }
+
+  private stopStreamMonitor() {
+    if (this.streamMonitor) window.clearInterval(this.streamMonitor);
+    this.streamMonitor = undefined;
+    this.streamKbpsValue = 0;
+  }
+
+  /* -------------------------------------------------------------- */
   /* transiciones                                                   */
   /* -------------------------------------------------------------- */
 
@@ -1094,6 +1326,8 @@ class StudioEngine {
     const previous = st.activeSceneId;
     setActiveScene(sceneId);
     if (st.studioMode) setPreviewScene(previous);
+    const next = getState().scenes.find((scene) => scene.id === sceneId);
+    this.asrun('ESCENA', `al aire: ${next?.name || sceneId}`);
   }
 
   /* -------------------------------------------------------------- */
@@ -1156,6 +1390,9 @@ class StudioEngine {
         codec: format.codec,
         inputFormat: format.inputFormat,
         outputPath: target,
+        bitrateKbps: st.output.bitrateKbps,
+        videoEncoder: st.output.videoEncoder,
+        forceTranscode: st.output.forceTranscode,
       });
       if (!res.ok) {
         this.stopVideo(stream);
@@ -1189,6 +1426,7 @@ class StudioEngine {
     this.recordStartedAt = Date.now();
     this.lastError = null;
     addLog('ok', `Grabando en ${target}`);
+    this.asrun('GRABACION', `inicio · ${target}`);
     return { ok: true };
   }
 
@@ -1197,11 +1435,13 @@ class StudioEngine {
     if (!recorder) return { ok: false, error: 'No se está grabando' };
     const path = this.recordPath;
     await new Promise<void>((resolve) => {
-      recorder.onstop = () => resolve();
+      const done = () => resolve();
+      recorder.onstop = done;
+      setTimeout(done, 3000);
       try {
         recorder.stop();
       } catch {
-        resolve();
+        done();
       }
     });
     this.recorder = null;
@@ -1214,6 +1454,7 @@ class StudioEngine {
       this.recordStream = null;
       if (result.ok) {
         addLog('ok', `Grabación guardada: ${path}`);
+        this.asrun('GRABACION', `fin · ${path || ''}`);
         return { ok: true, path: path || undefined };
       }
       addLog('error', `ffmpeg terminó con código ${result.code}. ${result.stderr.slice(-240)}`);
@@ -1229,22 +1470,35 @@ class StudioEngine {
     const result = await window.atelier.file.write(path, buffer);
     if (result.ok) {
       addLog('ok', `Grabación guardada: ${path}`);
+      this.asrun('GRABACION', `fin · ${path}`);
       return { ok: true, path };
     }
     addLog('error', `No se pudo guardar: ${result.error}`);
     return { ok: false, error: result.error };
   }
 
-  async startStreaming(): Promise<{ ok: boolean; error?: string }> {
+    async startStreaming(reconnect = false): Promise<{ ok: boolean; error?: string }> {
     if (this.streaming) return { ok: false, error: 'Ya se está transmitiendo' };
+    if (!reconnect) {
+      this.streamWanted = true;
+      this.streamRetry = 0;
+    }
+
     const st = getState();
-    if (!st.stream.url.trim()) return { ok: false, error: 'Configura la URL RTMP en Ajustes' };
+    if (!st.stream.url.trim()) {
+      this.streamWanted = false;
+      return { ok: false, error: 'Configura la URL RTMP en Ajustes' };
+    }
     const probe = await window.atelier.encoder.probe();
     if (!probe.available) {
+      this.streamWanted = false;
       return { ok: false, error: 'Se requiere ffmpeg para transmitir. Revisa Ajustes → Diagnóstico.' };
     }
     this.ensureAudio();
-    if (!this.dest) return { ok: false, error: 'El motor de audio no está disponible' };
+    if (!this.dest) {
+      this.streamWanted = false;
+      return { ok: false, error: 'El motor de audio no está disponible' };
+    }
     const format = pickRecorderFormat(true);
     const rtmpUrl = buildRtmpUrl(st.stream.url, st.stream.key);
 
@@ -1254,12 +1508,19 @@ class StudioEngine {
       inputFormat: format.inputFormat,
       rtmpUrl,
       bitrateKbps: st.output.bitrateKbps,
+      videoEncoder: st.output.videoEncoder,
+      forceTranscode: st.output.forceTranscode,
     });
-    if (!started.ok) return { ok: false, error: started.error || 'ffmpeg no pudo iniciar' };
+    if (!started.ok) {
+      if (reconnect) this.scheduleStreamRetry();
+      else this.streamWanted = false;
+      return { ok: false, error: started.error || 'ffmpeg no pudo iniciar' };
+    }
 
     const stream = this.buildOutputStream();
     if (!stream || !stream.getVideoTracks().length) {
       await window.atelier.encoder.stop('stream');
+      this.streamWanted = false;
       return { ok: false, error: 'No se pudo capturar la salida de video' };
     }
 
@@ -1267,6 +1528,7 @@ class StudioEngine {
     const recorder = this.makeRecorder(stream, format, st.output.bitrateKbps);
     recorder.ondataavailable = async (event) => {
       if (!event.data.size) return;
+      this.streamBytes += event.data.size;
       window.atelier.encoder.write('stream', await event.data.arrayBuffer());
     };
     recorder.start(1000);
@@ -1276,27 +1538,37 @@ class StudioEngine {
     this.streaming = true;
     this.streamStartedAt = Date.now();
     this.lastError = null;
+    this.streamRetry = 0;
+    this.startStreamMonitor();
     addLog('ok', `Transmitiendo a ${rtmpUrl.replace(/\/[^/]+$/, '/•••')} (${format.codec.toUpperCase()})`);
+    this.asrun('TRANSMISION', `inicio · ${rtmpUrl.replace(/\/[^/]+$/, '/•••')}`);
     return { ok: true };
   }
 
   async stopStreaming(): Promise<{ ok: boolean; error?: string }> {
+    this.streamWanted = false;
+    window.clearTimeout(this.streamRetryTimer);
+    this.streamRetry = 0;
     const recorder = this.streamer;
     if (!recorder) return { ok: false, error: 'No se está transmitiendo' };
     await new Promise<void>((resolve) => {
-      recorder.onstop = () => resolve();
+      const done = () => resolve();
+      recorder.onstop = done;
+      setTimeout(done, 3000);
       try {
         recorder.stop();
       } catch {
-        resolve();
+        done();
       }
     });
     this.streamer = null;
     this.streaming = false;
+    this.stopStreamMonitor();
     await new Promise((resolve) => setTimeout(resolve, 400));
     const result = await window.atelier.encoder.stop('stream');
     this.stopVideo(this.streamStream);
     this.streamStream = null;
+    this.asrun('TRANSMISION', 'fin');
     if (result.ok) {
       addLog('ok', 'Transmisión finalizada');
       return { ok: true };

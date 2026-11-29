@@ -24,6 +24,7 @@ No es otro OBS. Está pensada para el operador de aire de una televisora: interf
 - **Portable.** Un solo ejecutable; no instala servicios ni drivers.
 - **Bajo consumo.** Perfil 480p/24 fps para PC sin GPU, con decodificación solo de las fuentes al aire.
 - **Automatización de canal.** Tanda automática, parrilla con tiempos y playlist por carpeta.
+- **Pensada para quedar al aire.** Reconexión automática, cartel de respaldo, limitador de audio y registro de emisión en CSV.
 
 ## Funciones
 
@@ -66,6 +67,16 @@ No es otro OBS. Está pensada para el operador de aire de una televisora: interf
 - Perfiles de salida **Legado** (854×480 · 24 fps), **Estándar** (1280×720 · 30 fps) y **Alta definición** (1920×1080 · 30 fps).
 - Las fuentes visuales ocultas y las de escenas que no están al aire no crean decodificador.
 - Composición en Canvas 2D: funciona sin GPU dedicada.
+- Detección de encoders H.264 (NVENC, Quick Sync, AMF, libx264) con selección manual y opción de recodificar en CBR estable.
+
+### Confiabilidad y registro
+
+- **Reconexión automática:** si ffmpeg o el enlace caen, la app deja de mentir con "EN EL AIRE" y reintenta hasta tres veces con espera creciente, avisando en el registro y en la ventana de transmisión.
+- **Cartel de respaldo:** si ninguna fuente visual del programa tiene imagen (cámara desconectada, video roto, playlist vacía), sale al aire un cartel `SIN SEÑAL` con la escena y la hora en vez de negro.
+- **Limitador de picos** en el master y **nivelación automática** de volumen opcional, para que la tanda no salga más fuerte que el programa.
+- **Registro de emisión (as-run)**: CSV diario con cambios de escena, spots, tandas, grabaciones, transmisiones y cortes inesperados, pensado para facturación y control.
+- **Diagnóstico en vivo:** fps, frames perdidos durante grabación/transmisión, bitrate de subida, CPU y RAM.
+- **Atajos de operador:** `C` corte, `T` transición, `A` tanda, `R` grabar, `1–9` escenas.
 
 ## Capturas
 
@@ -104,6 +115,8 @@ El resultado queda en `release/ATELIER-<versión>-portable.exe`. Es un único ar
 4. En **Transmitir**, se pega el servidor RTMP y la clave, y se inicia la emisión.
 5. **Grabar** guarda la señal completa (incluida la tanda) en el equipo.
 
+Atajos: `C` corte al aire · `T` transición · `A` tanda publicitaria · `R` grabación · `1–9` escenas.
+
 ## Desarrollo
 
 ### Requisitos
@@ -134,7 +147,7 @@ ATELIER_SMOKE=1 npx electron .
 $env:ATELIER_SMOKE=1; npx electron .
 ```
 
-Verifica escaneo de carpetas, lista de reproducción, tanda publicitaria, dibujo del multivista, apertura de Ajustes/Transmitir/Anuncios, un anuncio ilegible y un cambio de escena con la tanda al aire. Termina con `SMOKE_OK` y código 0, o `SMOKE_FAIL`.
+Verifica escaneo de carpetas, lista de reproducción, tanda publicitaria, dibujo del multivista, apertura de Ajustes/Transmitir/Anuncios, un anuncio ilegible, un cambio de escena con la tanda al aire y la reconexión automática ante la caída de ffmpeg. Termina con `SMOKE_OK` y código 0, o `SMOKE_FAIL`.
 
 ## Arquitectura
 
@@ -179,32 +192,34 @@ La configuración del proyecto se guarda en `%APPDATA%/ATELIER/atelier-config.js
 
 ATELIER está en desarrollo activo. Lo que hoy **no** hace:
 
-- Una sola salida RTMP, sin reconexión automática si se cae el enlace ni panel de estadísticas de bitrate.
-- Codificación por hardware (NVENC/QSV/AMF): se usa libx264 o el codificador del navegador.
-- Audio con una sola pista mezclada; sin limitador, compresor, puerta de ruido ni plugins VST.
-- Sin filtros de video, recorte de fuentes, fuente de navegador (HTML), NDI/SRT, replay ni cámara virtual.
+- Una sola salida RTMP: sin SRT/WHIP ni varios destinos en paralelo.
+- Audio con una sola pista mezclada; sin compresor, puerta de ruido, EQ ni plugins VST.
+- Sin entrada NDI, SDI o RTSP, sin filtros de video ni recorte de fuentes, sin fuente de navegador (HTML).
+- Sin replay, cámara virtual ni salidas independientes de preview/multivista.
 - Un solo proyecto a la vez y sin deshacer.
 - Soporte oficial solo para Windows; macOS y Linux no están probados.
 
 ## Roadmap
 
-El plan de trabajo prioriza lo que evita salir del aire y lo que una televisora necesita para facturar emisión:
+El plan prioriza lo que evita salir del aire y lo que una televisora necesita para facturar emisión:
 
-1. **Confiabilidad** — vigilancia y reconexión de la transmisión, limitador/normalización de audio, slate de respaldo y registro de emisión (as-run log).
-2. **Rendimiento y operación** — codificación por hardware con fallback, atajos configurables y control remoto WebSocket, multivista con audímetros.
-3. **Diferenciación de canal** — tanda por reloj y pesos por campaña, cintillos con plantillas y cola de CG, filtros de audio y video básicos.
+1. **Confiabilidad — completado en 1.1:** reconexión de la transmisión, limitador y nivelación de audio, cartel de respaldo y registro de emisión (as-run).
+2. **Rendimiento y operación — en curso:** selección de encoder por hardware y diagnóstico ya disponibles; faltan atajos configurables y control remoto WebSocket, multivista con audímetros.
+3. **Diferenciación de canal:** tanda por reloj y pesos por campaña, cintillos con plantillas y cola de CG, filtros de audio y video básicos.
+4. **Realización competitiva con vMix:** entrada NDI/SDI, titulación, replay y salidas independientes.
 
-## ATELIER frente a OBS Studio
+## ATELIER frente a OBS Studio y vMix
 
-| | OBS Studio | ATELIER |
-| --- | --- | --- |
-| Tanda automática que pausa y reanuda el programa | ❌ | ✅ |
-| Importar una carpeta completa como fuente | ❌ | ✅ |
-| Parrilla con tiempos | ⚠️ plugin | ✅ |
-| Portable sin instalar | ⚠️ modo portable | ✅ |
-| Codificación por hardware, filtros, NDI, fuente web | ✅ | ❌ |
+| | OBS Studio 33 | vMix 29 | ATELIER |
+| --- | --- | --- | --- |
+| Tanda automática que pausa y reanuda el programa | ❌ | ❌ | ✅ |
+| Importar una carpeta completa como fuente | ❌ | ❌ | ✅ |
+| Parrilla con tiempos | ⚠️ plugin | ⚠️ playlist | ✅ |
+| Registro de emisión (as-run) | ❌ | ❌ | ✅ |
+| Portable, gratis y en español | ⚠️ portable | ❌ pago (USD 60–1.200) | ✅ |
+| Entrada NDI/SDI, titulación GT, replay, filtros, fuente web | ⚠️ NDI por plugin | ✅ | ❌ |
 
-OBS es un switcher genérico y maduro; ATELIER apunta a la continuidad de un canal. El roadmap de arriba marca qué falta para cerrar la brecha sin perder esa ventaja.
+OBS es un switcher genérico y gratuito; vMix es el estándar de realización para televisoras en Windows. ATELIER no compite en cantidad de efectos: apunta a la continuidad de un canal con costo cero, automatización de publicidad y registro de emisión. El [roadmap](#roadmap) marca qué falta para cerrar la brecha de realización.
 
 ## Contribuir
 

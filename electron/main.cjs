@@ -65,20 +65,68 @@ function ffmpegBin() {
 }
 
 let probeCache = null;
+const H264_ENCODERS = ['h264_nvenc', 'h264_qsv', 'h264_amf', 'h264_mf', 'libx264'];
+
 function probeFfmpeg() {
   if (probeCache) return Promise.resolve(probeCache);
   const bin = ffmpegBin();
-  return new Promise((resolve) => {
-    execFile(bin, ['-hide_banner', '-version'], { timeout: 6000, windowsHide: true }, (err, stdout) => {
-      probeCache = {
-        available: !err,
-        path: bin,
-        version: err ? null : String(stdout).split('\n')[0].slice(0, 160),
-        error: err ? String(err.message).slice(0, 240) : null,
-      };
-      resolve(probeCache);
+  const run = (args) =>
+    new Promise((resolve) => {
+      execFile(bin, args, { timeout: 8000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
+        resolve({ err, stdout: String(stdout || '') });
+      });
     });
-  });
+  return (async () => {
+    const version = await run(['-hide_banner', '-version']);
+    if (version.err) {
+      probeCache = {
+        available: false,
+        path: bin,
+        version: null,
+        error: String(version.err.message).slice(0, 240),
+        encoders: [],
+      };
+      return probeCache;
+    }
+    const list = await run(['-hide_banner', '-encoders']);
+    const found = new Set();
+    for (const line of list.stdout.split('\n')) {
+      const match = line.match(/\s(h264_[a-z0-9_]+|libx264)\s/);
+      if (match) found.add(match[1]);
+    }
+    probeCache = {
+      available: true,
+      path: bin,
+      version: version.stdout.split('\n')[0].slice(0, 160),
+      error: null,
+      encoders: H264_ENCODERS.filter((name) => found.has(name)),
+    };
+    return probeCache;
+  })();
+}
+
+/** Encoder H.264 disponible: el pedido, si no el mejor por hardware, si no libx264. */
+function pickVideoEncoder(preferred) {
+  const available = (probeCache && probeCache.encoders) || [];
+  const wanted = { x264: 'libx264', nvenc: 'h264_nvenc', qsv: 'h264_qsv', amf: 'h264_amf' }[preferred];
+  if (wanted && available.includes(wanted)) return wanted;
+  return ['h264_nvenc', 'h264_qsv', 'h264_amf', 'h264_mf'].find((name) => available.includes(name)) || 'libx264';
+}
+
+function videoEncodeArgs(encoder, bitrateKbps) {
+  const kbps = Math.max(400, Number(bitrateKbps) || 2000);
+  const rate = ['-b:v', `${kbps}k`, '-maxrate', `${kbps}k`, '-bufsize', `${kbps * 2}k`];
+  const common = ['-pix_fmt', 'yuv420p', '-g', '48'];
+  if (encoder === 'h264_nvenc') {
+    return ['-c:v', 'h264_nvenc', '-preset', 'p1', '-tune', 'll', '-rc', 'cbr', ...rate, ...common];
+  }
+  if (encoder === 'h264_qsv') {
+    return ['-c:v', 'h264_qsv', '-preset', 'veryfast', ...rate, ...common];
+  }
+  if (encoder === 'h264_amf') {
+    return ['-c:v', 'h264_amf', '-quality', 'speed', '-rc', 'cbr', ...rate, ...common];
+  }
+  return ['-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', ...common, ...rate];
 }
 
 const encoders = new Map();
@@ -86,38 +134,30 @@ const encoders = new Map();
 function buildEncoderArgs(opts) {
   const inputFormat = opts.inputFormat === 'matroska' ? 'matroska' : 'webm';
   const args = ['-hide_banner', '-loglevel', 'warning', '-y', '-f', inputFormat, '-i', 'pipe:0'];
+  const encoder = pickVideoEncoder(opts.videoEncoder);
+  // Copiar el H.264 del navegador es lo mas barato; recodificar da CBR estable.
+  const copyVideo = opts.codec === 'h264' && !opts.forceTranscode;
 
   if (opts.target === 'stream') {
-    if (opts.codec === 'h264') {
-      args.push('-c:v', 'copy');
-    } else {
-      args.push(
-        '-c:v',
-        'libx264',
-        '-preset',
-        'ultrafast',
-        '-tune',
-        'zerolatency',
-        '-pix_fmt',
-        'yuv420p',
-        '-g',
-        '48',
-        '-b:v',
-        `${Math.max(400, Number(opts.bitrateKbps) || 2000)}k`,
-        '-maxrate',
-        `${Math.max(400, Number(opts.bitrateKbps) || 2000)}k`,
-        '-bufsize',
-        `${Math.max(800, (Number(opts.bitrateKbps) || 2000) * 2)}k`,
-      );
-    }
+    if (copyVideo) args.push('-c:v', 'copy');
+    else args.push(...videoEncodeArgs(encoder, opts.bitrateKbps));
     args.push('-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-f', 'flv', opts.rtmpUrl);
     return args;
   }
 
-  if (opts.codec === 'h264') {
+  if (copyVideo) {
     args.push('-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', opts.outputPath);
   } else {
-    args.push('-c', 'copy', opts.outputPath);
+    args.push(
+      ...videoEncodeArgs(encoder, opts.bitrateKbps),
+      '-c:a',
+      'aac',
+      '-b:a',
+      '160k',
+      '-movflags',
+      '+faststart',
+      opts.outputPath,
+    );
   }
   return args;
 }
@@ -133,7 +173,7 @@ function startEncoder(opts, sender) {
   } catch (err) {
     return { ok: false, error: String(err) };
   }
-  const session = { proc, target, stderr: [], sender };
+  const session = { proc, target, stderr: [], sender, stopping: false };
   encoders.set(target, session);
   proc.stderr.on('data', (buf) => {
     const text = String(buf);
@@ -148,15 +188,19 @@ function startEncoder(opts, sender) {
       sender.send('app:log', { kind: 'error', text: `ffmpeg: ${err.message}` });
     }
   });
-  proc.on('close', () => {
+  proc.on('close', (code) => {
     if (encoders.get(target) === session) encoders.delete(target);
+    if (!session.stopping && sender && !sender.isDestroyed()) {
+      sender.send('encoder:exit', { target, code: typeof code === 'number' ? code : -1 });
+    }
   });
-  return { ok: true, path: bin };
+  return { ok: true, path: bin, encoder: pickVideoEncoder(opts.videoEncoder) };
 }
 
 ipcMain.handle('encoder:probe', () => probeFfmpeg());
 
-ipcMain.handle('encoder:start', (event, opts) => {
+ipcMain.handle('encoder:start', async (event, opts) => {
+  await probeFfmpeg();
   return startEncoder(opts, event.sender);
 });
 
@@ -173,6 +217,7 @@ ipcMain.on('encoder:write', (_event, target, chunk) => {
 ipcMain.handle('encoder:stop', async (_event, target) => {
   const session = encoders.get(target);
   if (!session) return { ok: false, code: null, stderr: '' };
+  session.stopping = true;
   encoders.delete(target);
   const stderr = session.stderr.join('');
   await new Promise((resolve) => {
@@ -193,9 +238,25 @@ ipcMain.handle('encoder:stop', async (_event, target) => {
   return { ok: session.proc.exitCode === 0, code: session.proc.exitCode, stderr: stderr.slice(-1200) };
 });
 
+if (isSmoke) {
+  // Solo para la prueba de humo: simula la caida del proceso de ffmpeg.
+  ipcMain.handle('encoder:smokeKill', async (_event, target) => {
+    const session = encoders.get(target);
+    if (!session) return { ok: false };
+    session.stopping = false;
+    try {
+      session.proc.kill();
+    } catch {
+      /* ya termino */
+    }
+    return { ok: true };
+  });
+}
+
 ipcMain.handle('encoder:abort', async (_event, target) => {
   const session = encoders.get(target);
   if (!session) return { ok: true };
+  session.stopping = true;
   encoders.delete(target);
   try {
     session.proc.stdin.end();
@@ -335,6 +396,35 @@ ipcMain.handle('shell:reveal', async (_event, filePath) => {
   return true;
 });
 
+/* ------------------------------------------------------------------ */
+/* registro de emision (as-run log)                                    */
+/* ------------------------------------------------------------------ */
+
+function asrunFile() {
+  const now = new Date();
+  const pad = (value) => String(value).padStart(2, '0');
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`;
+  return path.join(recordingsDir(), `atelier-asrun-${stamp}.csv`);
+}
+
+const csvCell = (value) => `"${String(value ?? '').replace(/"/g, '""')}"`;
+
+ipcMain.handle('asrun:append', async (_event, entry = {}) => {
+  try {
+    const file = asrunFile();
+    if (!fs.existsSync(file)) {
+      fs.writeFileSync(file, 'fecha_hora,tipo,detalle\r\n', 'utf8');
+    }
+    const line = [new Date().toISOString(), csvCell(entry.type || 'evento'), csvCell(entry.detail || '')].join(',');
+    fs.appendFileSync(file, `${line}\r\n`, 'utf8');
+    return { ok: true, path: file };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+});
+
+ipcMain.handle('asrun:path', () => asrunFile());
+
 ipcMain.handle('system:info', async () => {
   const cpus = os.cpus();
   return {
@@ -347,6 +437,7 @@ ipcMain.handle('system:info', async () => {
     chrome: process.versions.chrome,
     recordingsDir: recordingsDir(),
     configPath: configPath(),
+    asrunPath: asrunFile(),
   };
 });
 
@@ -500,11 +591,20 @@ function createWindow() {
               }
             }
           }
+          const step = (label) => console.log('[probe] ' + label);
           const api = window.__atelierSmoke || null;
-          const ads = { scanned: -1, playlist: false, onAir: false, painted: 0, cleared: null, brokenStart: null, brokenRecovered: null, brokenSeconds: null, sceneChangeOnAir: null, sceneChangeClean: null };
+          step(api ? 'api' : 'sin api');
+          const ads = { scanned: -1, playlist: false, onAir: false, painted: 0, cleared: null, brokenStart: null, brokenRecovered: null, brokenSeconds: null, sceneChangeOnAir: null, sceneChangeClean: null, streamStart: null, streamRetrying: null, streamStopped: null };
           if (api) {
+            // Higiene: quita fuentes de pruebas anteriores que hayan quedado guardadas.
+            for (const scene of api.getState().scenes) {
+              for (const source of scene.sources) {
+                if (source.name === 'SMOKE') api.removeSource(scene.id, source.id);
+              }
+            }
             const scan = await window.atelier.file.scan(${JSON.stringify(fixtureDir)}, ['video']);
             ads.scanned = scan.files ? scan.files.length : -1;
+            step('scan');
             const sceneId = api.getState().activeSceneId;
             const original = api.getState().ads;
             const playlist = api.createSource('playlist', {
@@ -515,6 +615,7 @@ function createWindow() {
             api.addSource(sceneId, playlist);
             await new Promise((resolve) => setTimeout(resolve, 1800));
             ads.playlist = !!api.engine.playlistState(playlist.id);
+            step('playlist');
             api.setAds({
               files: (scan.files || []).map((file) => file.path),
               enabled: false,
@@ -523,6 +624,7 @@ function createWindow() {
               programSourceId: playlist.id,
             });
             const started = await api.engine.startAdBreak();
+            step('ad-start');
             ads.started = started.ok;
             ads.onAir = api.engine.isAdOnAir();
             await new Promise((resolve) => setTimeout(resolve, 1800));
@@ -534,6 +636,7 @@ function createWindow() {
             }
             api.engine.stopAdBreak();
             ads.cleared = api.engine.isAdOnAir();
+            step('ad-stop');
 
             // Un anuncio que no abre no debe dejar la tanda al aire para siempre.
             const brokenPath = ${JSON.stringify(path.join(os.tmpdir(), 'atelier-smoke-broken', 'anuncio-roto.mp4'))};
@@ -546,6 +649,7 @@ function createWindow() {
             }
             ads.brokenRecovered = !api.engine.isAdOnAir();
             ads.brokenSeconds = Math.round((Date.now() - brokenAt) / 1000);
+            step('broken');
             if (api.engine.isAdOnAir()) api.engine.stopAdBreak();
 
             // Cambiar de escena con la tanda al aire no debe romper nada.
@@ -562,6 +666,8 @@ function createWindow() {
             if (otherScene) api.engine.transitionTo(otherScene.id, 'cut', 0);
             await new Promise((resolve) => setTimeout(resolve, 900));
             ads.sceneChangeOnAir = api.engine.isAdOnAir();
+            ads.limiter = !!api.getState().output.limiter;
+            ads.asrunApi = typeof window.atelier.asrun?.append === 'function';
             try {
               api.engine.stopAdBreak();
               ads.sceneChangeClean = !api.engine.isAdOnAir();
@@ -570,10 +676,27 @@ function createWindow() {
             }
             api.engine.transitionTo(sceneId, 'cut', 0);
             await new Promise((resolve) => setTimeout(resolve, 400));
+            step('scene');
+
+            // Si ffmpeg no puede conectar, la app debe reintentar sola y no colgarse.
+            api.setStream({ url: 'rtmp://127.0.0.1:1/live', key: 'smoke' });
+            step('stream-start');
+            const streamStart = await api.engine.startStreaming();
+            step('stream-started');
+            await new Promise((resolve) => setTimeout(resolve, 900));
+            await window.atelier.encoder.smokeKill('stream');
+            await new Promise((resolve) => setTimeout(resolve, 1500));
+            ads.streamStart = streamStart.ok;
+            ads.streamRetrying = api.engine.isStreamRetrying();
+            ads.streamStopped = !api.engine.streaming;
+            step('stream-wait');
+            api.engine.cancelStreamRetry();
+            api.setStream({ url: '', key: '' });
 
             api.removeSource(sceneId, playlist.id);
             api.setAds(original);
             await new Promise((resolve) => setTimeout(resolve, 900));
+            step('cleaned');
           }
 
           const tileCanvases = Array.from(document.querySelectorAll('.mv-tile canvas'));
@@ -626,10 +749,17 @@ function createWindow() {
           const codecs = ['video/webm;codecs=h264,opus', 'video/x-matroska;codecs=avc1,opus', 'video/webm;codecs=vp8,opus', 'video/webm;codecs=vp9,opus'].map(
             (mime) => mime + '=' + MediaRecorder.isTypeSupported(mime),
           );
+          step('ui');
+          const asrunPath = await window.atelier.asrun.path();
+          step('done');
           return JSON.stringify({
             root: !!document.querySelector('#root > *'),
             title: document.title,
             boot: window.__atelierBoot || null,
+            asrunPath,
+            encoders: await (async () => (await window.atelier.encoder.probe()).encoders || [])()
+              .then((list) => list)
+              .catch(() => []),
             canvas: size,
             paintedSamples: painted,
             scenes: document.querySelectorAll('.scene-row').length,
@@ -644,8 +774,20 @@ function createWindow() {
             codecs,
           });
         })()`;
-        const state = await mainWindow.webContents.executeJavaScript(probe);
+        let state = '{}';
+        try {
+          state = await mainWindow.webContents.executeJavaScript(probe);
+        } catch (err) {
+          console.log('[smoke] probe error', String((err && err.stack) || err).slice(0, 600));
+        }
         console.log('[smoke] state', state);
+        try {
+          const csv = fs.readFileSync(asrunFile(), 'utf8');
+          const lines = csv.trim().split('\r\n');
+          console.log('[smoke] asrun', lines.length - 1, 'eventos |', lines.slice(1, 3).join(' | ').slice(0, 240));
+        } catch (err) {
+          console.log('[smoke] asrun no disponible', String(err).slice(0, 120));
+        }
         console.log(sawError ? 'SMOKE_FAIL' : 'SMOKE_OK');
         app.exit(sawError ? 1 : 0);
       }, 4500);

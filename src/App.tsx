@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { engine } from './engine/engine';
 import { useStore } from './state/useStore';
-import { addLog, setPreviewScene } from './state/store';
+import { addLog, getState, setPreviewScene } from './state/store';
 import { TopBar } from './components/TopBar';
 import { ScenesPanel } from './components/ScenesPanel';
 import { Monitors } from './components/Monitors';
@@ -39,6 +39,24 @@ export default function App() {
         const scene = state.scenes[digit - 1];
         if (state.studioMode) setPreviewScene(scene.id);
         else engine.transitionTo(scene.id, 'cut', 0);
+      }
+      if (event.key === 'c' || event.key === 'C') {
+        const current = getState();
+        if (current.studioMode && current.previewSceneId) engine.transitionTo(current.previewSceneId, 'cut', 0);
+      }
+      if (event.key === 't' || event.key === 'T') {
+        const current = getState();
+        if (current.studioMode && current.previewSceneId) engine.transitionTo(current.previewSceneId, 'fade', 400);
+      }
+      if (event.key === 'a' || event.key === 'A') {
+        if (engine.isAdOnAir()) engine.stopAdBreak();
+        else void engine.startAdBreak();
+      }
+      if (event.key === 'r' || event.key === 'R') {
+        const task = engine.recording ? engine.stopRecording() : engine.startRecording();
+        void task.then((result) => {
+          if (!result.ok && result.error && result.error !== 'cancelado') addLog('error', result.error);
+        });
       }
     };
     window.addEventListener('keydown', handler);

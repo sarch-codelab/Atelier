@@ -45,10 +45,18 @@ declare global {
           outputPath?: string;
           rtmpUrl?: string;
           bitrateKbps?: number;
-        }) => Promise<{ ok: boolean; error?: string; path?: string }>;
+          videoEncoder?: 'auto' | 'x264' | 'nvenc' | 'qsv' | 'amf';
+          forceTranscode?: boolean;
+        }) => Promise<{ ok: boolean; error?: string; path?: string; encoder?: string }>;
         write: (target: 'record' | 'stream', chunk: ArrayBuffer) => void;
         stop: (target: 'record' | 'stream') => Promise<{ ok: boolean; code: number | null; stderr: string }>;
         abort: (target: 'record' | 'stream') => Promise<{ ok: boolean }>;
+        onExit: (handler: (payload: { target: 'record' | 'stream'; code: number }) => void) => () => void;
+        smokeKill?: (target: 'record' | 'stream') => Promise<{ ok: boolean }>;
+      };
+      asrun: {
+        append: (entry: { type: string; detail?: string }) => Promise<{ ok: boolean; path?: string; error?: string }>;
+        path: () => Promise<string>;
       };
       system: {
         info: () => Promise<SystemInfo>;

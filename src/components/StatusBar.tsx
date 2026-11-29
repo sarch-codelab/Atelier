@@ -32,6 +32,11 @@ export function StatusBar() {
       <div className="status-item mono">
         {state.output.width}×{state.output.height}
       </div>
+      {(engine.recording || engine.streaming) && engine.dropped > 0 && (
+        <div className="status-item mono log-warn">drops {engine.dropped}</div>
+      )}
+      {engine.streaming && <div className="status-item mono">{engine.streamBitrateKbps()} kbps</div>}
+      {engine.isStreamRetrying() && <div className="status-item log-warn">reconectando…</div>}
       {stats && (
         <>
           <div className="status-item mono">CPU {stats.cpuPercent.toFixed(0)}%</div>

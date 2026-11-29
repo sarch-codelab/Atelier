@@ -115,6 +115,14 @@ export interface OutputSettings {
   bitrateKbps: number;
   showMultiview: boolean;
   monitorAudio: boolean;
+  /** Limitador de picos en el master. */
+  limiter: boolean;
+  /** Nivelación automática de volumen entre programa y tanda. */
+  normalizeAudio: boolean;
+  /** Codificador para la ruta de recodificación. */
+  videoEncoder: 'auto' | 'x264' | 'nvenc' | 'qsv' | 'amf';
+  /** Recodifica siempre en CBR en vez de copiar el flujo del navegador. */
+  forceTranscode: boolean;
 }
 
 export interface StreamSettings {
@@ -148,6 +156,8 @@ export interface SystemInfo {
   chrome: string;
   recordingsDir: string;
   configPath: string;
+  /** Archivo CSV de registro de emisión del día. */
+  asrunPath: string;
 }
 
 export interface SystemStats {
@@ -162,6 +172,8 @@ export interface EncoderProbe {
   path: string;
   version: string | null;
   error: string | null;
+  /** Encoders H.264 que ofrece este ffmpeg. */
+  encoders: string[];
 }
 
 export interface DesktopSource {

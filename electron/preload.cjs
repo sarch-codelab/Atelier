@@ -23,6 +23,18 @@ contextBridge.exposeInMainWorld('atelier', {
     write: (target, chunk) => ipcRenderer.send('encoder:write', target, chunk),
     stop: (target) => ipcRenderer.invoke('encoder:stop', target),
     abort: (target) => ipcRenderer.invoke('encoder:abort', target),
+    onExit: (handler) => {
+      const listener = (_event, payload) => handler(payload);
+      ipcRenderer.on('encoder:exit', listener);
+      return () => ipcRenderer.removeListener('encoder:exit', listener);
+    },
+    ...(process.env.ATELIER_SMOKE === '1'
+      ? { smokeKill: (target) => ipcRenderer.invoke('encoder:smokeKill', target) }
+      : {}),
+  },
+  asrun: {
+    append: (entry) => ipcRenderer.invoke('asrun:append', entry),
+    path: () => ipcRenderer.invoke('asrun:path'),
   },
   system: {
     info: () => ipcRenderer.invoke('system:info'),

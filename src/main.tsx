@@ -9,6 +9,7 @@ import {
   initState,
   removeSource,
   setAds,
+  setStream,
 } from './state/store';
 import './styles.css';
 
@@ -33,6 +34,7 @@ async function boot() {
       addSource,
       removeSource,
       setAds,
+      setStream,
     };
   }
   const container = document.getElementById('root');

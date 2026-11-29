@@ -3,7 +3,7 @@
   "productName": "ATELIER",
   "private": true,
   "type": "module",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "ATELIER - suite de produccion y emision en vivo de bajo consumo para television",
   "main": "electron/main.cjs",
   "author": "ATELIER",

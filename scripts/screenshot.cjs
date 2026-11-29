@@ -15,6 +15,7 @@ ipcMain.handle('encoder:probe', () => ({
   path: 'ffmpeg',
   version: 'ffmpeg version 6.1.1-essentials_build',
   error: null,
+  encoders: ['h264_nvenc', 'h264_qsv', 'libx264'],
 }));
 ipcMain.handle('system:info', () => ({
   platform: process.platform,
@@ -26,6 +27,7 @@ ipcMain.handle('system:info', () => ({
   chrome: process.versions.chrome,
   recordingsDir: '',
   configPath: '',
+  asrunPath: '',
 }));
 ipcMain.handle('system:stats', async () => {
   const mem = await process.getProcessMemoryInfo();

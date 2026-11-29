@@ -124,6 +124,22 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
               />
               <span>Mostrar multivista</span>
             </label>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={state.output.limiter}
+                onChange={(event) => setOutput({ limiter: event.target.checked })}
+              />
+              <span>Limitador de picos en el master</span>
+            </label>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={state.output.normalizeAudio}
+                onChange={(event) => setOutput({ normalizeAudio: event.target.checked })}
+              />
+              <span>Nivelar el volumen automáticamente</span>
+            </label>
           </section>
 
           <section>
@@ -132,6 +148,44 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
               La emisión tiene su propia ventana: el botón <strong>Transmitir</strong> de la barra superior. Aquí solo se
               define cómo se compone la señal (resolución, cadencia, bitrate y monitoreo de audio).
             </p>
+          </section>
+
+          <section>
+            <h3>Codificación</h3>
+            <p className="hint">
+              ffmpeg detectado:{' '}
+              <strong>{probe ? probe.encoders.join(', ') || 'sin encoders' : 'comprobando…'}</strong>. Cuando la señal se
+              recodifica se usa el encoder elegido; si no está disponible, se usa libx264.
+            </p>
+            <label className="field">
+              <span>Encoder de video</span>
+              <select
+                value={state.output.videoEncoder}
+                disabled={live}
+                onChange={(event) => setOutput({ videoEncoder: event.target.value as OutputSettings['videoEncoder'] })}
+              >
+                <option value="auto">Automático (mejor disponible)</option>
+                <option value="x264">CPU · libx264</option>
+                <option value="nvenc" disabled={!probe?.encoders.includes('h264_nvenc')}>
+                  NVIDIA NVENC
+                </option>
+                <option value="qsv" disabled={!probe?.encoders.includes('h264_qsv')}>
+                  Intel Quick Sync
+                </option>
+                <option value="amf" disabled={!probe?.encoders.includes('h264_amf')}>
+                  AMD AMF
+                </option>
+              </select>
+            </label>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={state.output.forceTranscode}
+                disabled={live}
+                onChange={(event) => setOutput({ forceTranscode: event.target.checked })}
+              />
+              <span>Recodificar siempre (bitrate constante, más CPU/GPU)</span>
+            </label>
           </section>
 
           <section>
@@ -170,6 +224,12 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                       abrir carpeta
                     </button>
                   </div>
+                  <div className="diag-row">
+                    <span>Registro de emisión</span>
+                    <button className="link" onClick={() => window.atelier.file.reveal(info.asrunPath)}>
+                      abrir CSV del día
+                    </button>
+                  </div>
                   <code className="diag-path">{info.configPath}</code>
                 </>
               )}
@@ -192,6 +252,10 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
               </button>
             </div>
             <p className="hint">ATELIER guarda la configuración automáticamente en el equipo. No requiere cuenta ni nube.</p>
+            <p className="hint">
+              Atajos: <strong>C</strong> corte · <strong>T</strong> transición · <strong>A</strong> tanda publicitaria ·{' '}
+              <strong>R</strong> grabar · <strong>1–9</strong> escenas.
+            </p>
           </section>
         </div>
       </div>

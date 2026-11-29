@@ -26,6 +26,7 @@ export function BroadcastModal({ onClose, onOpenSettings }: { onClose: () => voi
   }, []);
 
   const live = engine.streaming;
+  const retrying = engine.isStreamRetrying();
   const destination = `${state.stream.url.trim().replace(/\/+$/, '')}${state.stream.key.trim() ? '/•••' : ''}`;
 
   const start = async () => {
@@ -66,11 +67,17 @@ export function BroadcastModal({ onClose, onOpenSettings }: { onClose: () => voi
           <div className={`air-card ${live ? 'is-live' : ''}`}>
             <div className="air-state">
               <span className="air-dot" />
-              <strong>{live ? 'EN EL AIRE' : 'FUERA DEL AIRE'}</strong>
+              <strong>{live ? 'EN EL AIRE' : retrying ? 'RECONECTANDO' : 'FUERA DEL AIRE'}</strong>
             </div>
             <div className="air-meta">
               <span className="mono">{clock(engine.streamElapsed())}</span>
-              <span className="hint">{live ? destination || 'destino activo' : 'listo para conectar'}</span>
+              <span className="hint">
+                {live
+                  ? `${destination || 'destino activo'} · ${engine.streamBitrateKbps()} kbps`
+                  : retrying
+                    ? 'se reintenta solo al recuperar el enlace'
+                    : 'listo para conectar'}
+              </span>
             </div>
           </div>
 
@@ -134,6 +141,17 @@ export function BroadcastModal({ onClose, onOpenSettings }: { onClose: () => voi
             {live ? (
               <button className="btn btn-danger" onClick={stop} disabled={busy}>
                 Cortar transmisión
+              </button>
+            ) : retrying ? (
+              <button
+                className="btn btn-danger"
+                onClick={() => {
+                  engine.cancelStreamRetry();
+                  addLog('warn', 'Reconexión cancelada por el operador');
+                  onClose();
+                }}
+              >
+                Cancelar reconexión
               </button>
             ) : (
               <button
