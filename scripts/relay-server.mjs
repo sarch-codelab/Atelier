@@ -49,6 +49,8 @@ import path from 'node:path';
 
 import { WebSocket, WebSocketServer } from 'ws';
 
+import { createIdentitySurface, readGateFlags } from '../relay/relay/identity.mjs';
+
 const PROTOCOL = 1;
 const MAX_FRAME_BYTES = 256 * 1024;
 const IDLE_TIMEOUT_MS = 120_000;
@@ -66,6 +68,9 @@ const CHALLENGE_GLOBAL_PER_MIN = 120;
 const CHALLENGE_PER_IP_PER_MIN = 20;
 /** Alto de la sala pública de desarrollo (modo secreto compartido). */
 const DEFAULT_ROOM = 'atelier-phone';
+/** Códigos de cierre de la compuerta, para no duplicar números. */
+const CLOSE_GATE_UNAUTHORIZED = 4401;
+const CLOSE_GATE_VIOLATION = 1008;
 
 const args = process.argv.slice(2);
 const flag = (name) => args.includes(`--${name}`);
@@ -272,6 +277,13 @@ const log = (level, message) => {
   if (level !== 'info' || verbose) console.log(`[relay] ${message}`);
 };
 
+/**
+ * El código con el que la compuerta cerró el socket. La compuerta guarda el
+ * motivo, no el código; para no exponer su estado interno, se deriva del
+ * motivo. Un socket que llegó hasta acá está cerrado por ticket o por flood.
+ */
+const lastGateCode = (gate) => (/flood/i.test(gate.closedReason || '') ? 4409 : CLOSE_GATE_UNAUTHORIZED);
+
 const safeOrigin = (raw) => {
   try {
     return new URL(raw).origin;
@@ -281,6 +293,43 @@ const safeOrigin = (raw) => {
 };
 
 const allowedOrigins = new Set(originList.map(safeOrigin).filter(Boolean));
+
+/**
+ * Compuerta de cuentas (Atelier Studio). **Apagada por defecto.**
+ *
+ * Con la bandera apagada, `identity.enabled` es `false` y este módulo no
+ * interviene en nada: el relay se comporta como antes de existir el archivo.
+ * Con ella encendida, los sockets que **presentan ticket** pasan por la
+ * compuerta; los que no, siguen el camino de siempre (Field todavía no manda
+ * la trama `auth`, y no debe quedar bloqueado por encender una bandera).
+ *
+ * Ver `relay/relay/identity.mjs` para la política completa.
+ */
+/**
+ * Sockets vivos por id, para que la compuerta pueda cerrar el **socket real**
+ * cuando vence el plazo o detecta abuso. La compuerta vive en un módulo sin
+ * sockets; esta tabla es el puente, y se limpia en `close`.
+ */
+const liveSockets = new Map(); // socketId → ws
+
+const gateFlags = readGateFlags({ env: process.env, args });
+const identity = createIdentitySurface({
+  enabled: gateFlags.enabled,
+  urlTicket: gateFlags.urlTicket,
+  trustedProxies: gateFlags.trustedProxies,
+  log,
+  onKick: (socketId, code, reason) => {
+    const ws = liveSockets.get(socketId);
+    if (!ws) return;
+    closeSocket(ws, code, reason);
+  },
+});
+if (gateFlags.enabled) {
+  log(
+    'info',
+    `compuerta de cuentas activa${gateFlags.urlTicket ? ' (ticket por URL: SÍ, solo depuración)' : ' (solo primera trama)'}`,
+  );
+}
 
 const secretMatches = (presented) => {
   const a = Buffer.from(String(presented || ''), 'utf8');
@@ -346,7 +395,14 @@ const createServer = () => {
       res.end(JSON.stringify({ ok: true, rooms: rooms.size, turn: !!(TURN_SECRET && TURN_URLS.length) }));
       return;
     }
-    if (req.url === '/turn' || req.url?.startsWith('/turn?')) {
+    // `/turn` y `/atelier/ticket` los resuelve `handleHttp`, que es quien
+    // conoce las banderas y la autenticación.
+    if (
+      req.url === '/turn' ||
+      req.url?.startsWith('/turn?') ||
+      req.url === '/atelier/ticket' ||
+      req.url?.startsWith('/atelier/ticket?')
+    ) {
       server.emit('relayHttp', req, res);
       return;
     }
@@ -361,6 +417,7 @@ const createServer = () => {
 
 const server = createServer();
 const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME_BYTES, clientTracking: false });
+let socketSeq = 0;
 
 /**
  * Credenciales TURN temporales (coturn REST: usuario `<vence>:<nombre>` firmado
@@ -407,6 +464,66 @@ const handleHttp = (req, res) => {
     log('info', `credenciales TURN emitidas (${auth.installId})`);
     return;
   }
+  /**
+   * `POST /atelier/ticket`: emite un ticket de cuentas.
+   *
+   * **Estado: provisional.** Hoy se autentica con el secreto de desarrollo
+   * (`PHONE_RELAY_SECRET`), que este relay ya acepta como acceso total en modo
+   * desarrollo. No es una vía nueva de privilegio: es el mismo secreto, en la
+   * misma superficie. Cuando exista la integración con InfiniHon, el cuerpo de
+   * este handler cambia `authenticateHost()` por la validación del access token
+   * con `relay/account/verify.mjs` y la consulta de correo con
+   * `relay/account/policy.mjs`. **No** está hecho, y no se presenta como hecho.
+   *
+   * Responde `{ticket, connectionNonce, expiresIn}`. El nonce es obligatorio:
+   * lo genera el relay y el cliente debe devolverlo en la primera trama, o el
+   * ticket no le sirve a nadie que solo haya leído la URL del handshake.
+   */
+  if (url.pathname === '/atelier/ticket' && req.method === 'POST') {
+    if (!gateFlags.enabled) {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'compuerta apagada' }));
+      return;
+    }
+    const auth = authenticateHost(req.headers.authorization);
+    if (!auth.ok) {
+      res.writeHead(401, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(JSON.stringify({ ok: false, error: auth.code }));
+      return;
+    }
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+      if (body.length > 4_096) req.destroy();
+    });
+    req.on('end', () => {
+      let payload = {};
+      try {
+        payload = body ? JSON.parse(body) : {};
+      } catch {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'JSON inválido' }));
+        return;
+      }
+      try {
+        const issued = identity.mintTicket({
+          accountId: String(payload.accountId || auth.installId),
+          studioId: String(payload.studioId || ''),
+          deviceId: String(payload.deviceId || ''),
+          sessionId: String(payload.sessionId || ''),
+        });
+        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ ok: true, ...issued }));
+        log('info', 'ticket de cuentas emitido (modo desarrollo)');
+      } catch (error) {
+        // El almacén rechaza un ticket sin Studio, y nunca sin nonce.
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: String(error.message || error) }));
+      }
+    });
+    return;
+  }
+
   server.emit('relayHttp', req, res);
 };
 
@@ -418,7 +535,15 @@ server.on('upgrade', (req, socket, head) => {
     socket.destroy();
     return;
   }
-  if (url.pathname !== '/relay' && url.pathname !== '/signal') {
+  const isAccountPath = url.pathname === '/account';
+  // `/account` solo existe con la compuerta encendida. Apagada, la ruta no
+  // está: menos superficie, y nada nuevo que pueda romperse sin querer.
+  if (isAccountPath && !identity.enabled) {
+    socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  if (!isAccountPath && url.pathname !== '/relay' && url.pathname !== '/signal') {
     socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
     socket.destroy();
     return;
@@ -431,10 +556,34 @@ server.on('upgrade', (req, socket, head) => {
     socket.destroy();
     return;
   }
-  wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+  // Compuerta de cuentas: solo si la bandera está encendida **y** el socket
+  // trae ticket. Sin ticket, camino de siempre.
+  let admitted = null;
+  if (identity.enabled) {
+    const socketId = `s${++socketSeq}`;
+    req.atelierSocketId = socketId;
+    admitted = identity.admit(req, socketId);
+    if (admitted?.reject) {
+      log('warn', `compuerta rechazó el socket (${admitted.reason})`);
+      socket.write(`HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n`);
+      socket.destroy();
+      return;
+    }
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    if (admitted?.gate) ws.atelierGate = admitted.gate;
+    wss.emit('connection', ws, req);
+  });
 });
 
 wss.on('connection', (ws, req) => {
+  // Compuerta de cuentas (si la bandera estaba encendida y hubo ticket). A
+  // partir de acá, **todo** mensaje pasa por ella antes de tocar el relay: si
+  // el socket no está autenticado, la compuerta descarta el mensaje y cuenta;
+  // no hay señalización, ni `register`, ni `hello` antes del canje.
+  ws.atelierGate = ws.atelierGate || null;
+  ws.atelierSocketId = req.atelierSocketId || '';
+  if (ws.atelierSocketId) liveSockets.set(ws.atelierSocketId, ws);
   // Se guarda para el registro del host; nunca se registra en logs.
   ws.atelierAuth = req.headers.authorization || '';
   ws.atelierIp = String(req.socket?.remoteAddress || '');
@@ -468,6 +617,33 @@ wss.on('connection', (ws, req) => {
 
   ws.on('message', (raw, isBinary) => {
     ws.atelierAlive = true;
+    // Con compuerta: nada se procesa sin identidad. El mensaje se descarta o
+    // se cierra el socket según la compuerta; nunca llega al resto.
+    if (ws.atelierGate) {
+      if (isBinary) {
+        ws.atelierGate.close(CLOSE_GATE_VIOLATION, 'binario antes de autenticar');
+        return;
+      }
+      let parsed = null;
+      try {
+        parsed = JSON.parse(String(raw));
+      } catch {
+        ws.atelierGate.close(CLOSE_GATE_VIOLATION, 'JSON inválido antes de autenticar');
+        return;
+      }
+      const decision = ws.atelierGate.handle(parsed);
+      if (!decision.ok) {
+        // 'autenticado' = la trama `auth` hizo su trabajo; el resto se
+        // descarta (no se reenvía) y los mensajes siguientes ya pasan.
+        if (decision.reason === 'cerrado' || decision.reason === 'flood' || decision.reason === 'ticket') {
+          const code = ws.atelierGate.closed ? lastGateCode(ws.atelierGate) : CLOSE_GATE_UNAUTHORIZED;
+          closeSocket(ws, code, 'compuerta: ' + decision.reason);
+        }
+        return;
+      }
+      ws.atelierAccount = ws.atelierGate.identity;
+      raw = JSON.stringify(decision.message);
+    }
     if (isBinary || raw.length > MAX_FRAME_BYTES) {
       closeSocket(ws, 1003, 'solo JSON pequeño');
       return;
@@ -696,6 +872,12 @@ wss.on('connection', (ws, req) => {
     clearTimeout(helloTimer);
     clearInterval(idleTimer);
     detach(ws);
+    // La compuerta no se queda con el cupo de un socket que ya murió: sin esto,
+    // 8 sockets cerrados de una IP bloquearían a esa IP para siempre.
+    if (ws.atelierSocketId) {
+      liveSockets.delete(ws.atelierSocketId);
+      identity.release(ws.atelierSocketId);
+    }
   });
   ws.on('error', () => {
     clearTimeout(helloTimer);

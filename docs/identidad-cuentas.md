@@ -587,12 +587,15 @@ Todo probado **contra un proveedor de referencia local**, no contra InfiniHon.
 | --- | --- | --- |
 | `electron/account/oidc.mjs` | discovery, login PKCE con redirect fijo, `state`, `nonce`, canje, verificación del ID token contra el JWKS, refresh, puertos alternativos | 12 |
 | `relay/account/verify.mjs` | validación de tokens: firma, `iss`, `aud`, `exp`, `typ`; distinción ID/access | 9 |
-| `relay/account/ticket.mjs` | sesión de Atelier con `sessionId` rotado, tickets de un uso atados a sesión, `connectionNonce`, canje atómico (`peek`/`redeemIfMatch`), redacción de logs | 26 |
+| `relay/account/ticket.mjs` | sesión de Atelier con `sessionId` rotado, tickets de un uso atados a sesión, **nonce obligatorio**, canje atómico (`peek`/`redeemIfMatch`), redacción de logs | 29 |
 | `relay/account/policy.mjs` | correo verificado consultado del lado del relay, **falla cerrado** en ocho situaciones | 9 |
 | `relay/account/gate.mjs` | compuerta del WebSocket: nada antes del ticket, cierre por tiempo, flood, cupo por IP y pruebas de abuso | 22 |
+| `relay/account/client-ip.mjs` | IP real detrás de un proxy de confianza; cabecera ignorada sin él; validación de forma | 11 |
+| `relay/relay/identity.mjs` | la bandera: qué socket entra a la compuerta y cuál sigue el camino de siempre | 13 |
+| `tests/relay-gate-e2e.test.mjs` | el relay real con WebSockets reales: nada antes del `auth`, timeout, nonce, reuso, capacidad | 15 |
 | `tests/package.test.mjs` | qué viaja en el `.exe`, que el relay no viaje, que el staging se ejecute, y el icono | 10 |
 
-Total: **88 pruebas** en los módulos de cuentas y empaquetado.
+Total: **130 pruebas** en cuentas y empaquetado: 115 de los módulos más 15 con WebSockets reales contra el servidor.
 
 ### 15.1 Qué corre dónde (y por qué importa)
 
@@ -694,29 +697,30 @@ guion**: sigue pendiente que InfiniHon demuestre que una cuenta sin verificar no
 puede llegar a `email_verified_at`, y que ese campo no se escribe desde el
 cliente.
 
-### 15.5 Lo que NO está implementado (y no se declara como si lo estuviera)
+### 15.5 Estado real: piezas probadas, integración no
 
-Los módulos de esta sección están probados **como piezas**. Estas cinco cosas
-están sin hacer, y hasta que no estén, la integración no está terminada:
+La compuerta ya está **montada en `scripts/relay-server.mjs`** detrás de la
+bandera `ATELIER_ACCOUNT_GATE`, apagada por defecto: ver
+[`compuerta-relay.md`](compuerta-relay.md). Eso mueve la línea, pero no la
+borra. Cuatro cosas siguen pendientes y ninguna prueba local las reemplaza:
 
-1. **El relay real no usa esta compuerta todavía.** `scripts/relay-server.mjs`
-   es la versión de la fase 1 y no monta `relay/account/*`: no hay
-   `POST /atelier/session` ni `POST /atelier/ticket`. La compuerta y el ticket
-   existen y están probados, pero **no están conectados al servidor que se
-   despliega**. Eso es lo primero que falta.
-2. **La consulta de correo verificado no existe.** `policy.mjs` recibe una
-   función; la que consulta `profiles.email_verified_at` con credencial de
-   servicio la tiene que escribir y probar el relay. La política está probada
-   con datos; la consulta real, no.
-3. **El cliente OIDC real no se probó.** El de las pruebas es local, con su
-   propio JWKS. Falta contra el emisor de staging (y ver §15.1.1 y
-   [`pruebas-staging.md`](pruebas-staging.md)).
-4. **Field no tiene login ni sesión de Atelier**, ni el `auth` de primera trama.
-5. **El `.exe` portable no se probó**: no hay binario de Electron en este
-   entorno. Lo probado es el contenido del `.asar` y la ejecución del login
-   desde él.
+**InfiniHon real**
+1. No hay staging ni `client_id` definitivos ni redirect decidido.
+2. `relay/account/verify.mjs` nunca se probó contra el emisor real.
+3. `POST /atelier/ticket` se autentica con el **secreto de desarrollo** que este
+   relay ya acepta; todavía no con un access token de InfiniHon.
 
-Y no existe staging, que es lo que desbloquea 2, 3 y el redirect definitivo.
+**Correo verificado**
+4. La consulta real a `profiles.email_verified_at` **no existe**. La política
+   está probada con datos inyectados; sin esa función, en el servidor **no se
+   aplica**.
+
+**Field**
+5. No manda `auth` ni tiene login. Sigue funcionando por `/signal` con la
+   bandera apagada **y** encendida (probado en las dos).
+
+**`.exe`**
+6. El portable real no se probó. Lo probado es el `.asar` y el login desde él.
 
 ### 15.6 Errores reales corregidos al escribir estas pruebas
 

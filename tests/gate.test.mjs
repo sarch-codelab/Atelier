@@ -14,6 +14,9 @@ import { test } from 'node:test';
 import { createGateRegistry, GATE_DEFAULTS, openGate } from '../relay/account/gate.mjs';
 import { createConnectionNonce, createTicketStore } from '../relay/account/ticket.mjs';
 
+/** Nonce con forma válida: el ticket ya no se emite sin él. */
+const nonceValido = () => createConnectionNonce();
+
 /** Socket de prueba: registra los cierres con su código. */
 function fakeSocket() {
   const closed = [];
@@ -93,7 +96,7 @@ test('un ticket de otra conexión (nonce distinto) se rechaza', () => {
 
 test('un ticket válido pero sin el nonce exigido se rechaza', () => {
   const store = createTicketStore();
-  const ticket = store.issue({ accountId: 'ana', studioId: 'st_x', connectionNonce: 'abc' });
+  const ticket = store.issue({ accountId: 'ana', studioId: 'st_x', connectionNonce: nonceValido() });
   const socket = fakeSocket();
   const gate = openGate({ store, socketId: 's4', close: socket.close, setTimer: (fn) => ({ fn, unref() {} }) });
   assert.equal(gate.handle({ type: 'auth', ticket: ticket.ticket }).reason, 'ticket');
@@ -102,7 +105,7 @@ test('un ticket válido pero sin el nonce exigido se rechaza', () => {
 
 test('un ticket ya usado no vuelve a abrir', () => {
   const store = createTicketStore();
-  const ticket = store.issue({ accountId: 'ana', studioId: 'st_x' });
+  const ticket = store.issue({ accountId: 'ana', studioId: 'st_x' , connectionNonce: nonceValido() });
   const gate = openGate({ store, socketId: 's5', setTimer: (fn) => ({ fn, unref() {} }) });
   assert.ok(gate.authenticate(ticket.ticket));
   // Otro socket con el mismo ticket: el almacén ya lo borró.
@@ -136,7 +139,7 @@ test('si no se presenta ticket a tiempo, el socket se cierra', () => {
 test('autenticarse cancela el temporizador de cierre', () => {
   let cleared = false;
   const store = createTicketStore();
-  const ticket = store.issue({ accountId: 'ana', studioId: 'st_x' });
+  const ticket = store.issue({ accountId: 'ana', studioId: 'st_x' , connectionNonce: nonceValido() });
   const gate = openGate({
     store,
     socketId: 's8',
@@ -151,8 +154,8 @@ test('autenticarse cancela el temporizador de cierre', () => {
 
 test('no se reautentica sobre una sesión abierta', () => {
   const store = createTicketStore();
-  const uno = store.issue({ accountId: 'ana', studioId: 'st_a' });
-  const dos = store.issue({ accountId: 'luis', studioId: 'st_b' });
+  const uno = store.issue({ accountId: 'ana', studioId: 'st_a' , connectionNonce: nonceValido() });
+  const dos = store.issue({ accountId: 'luis', studioId: 'st_b' , connectionNonce: nonceValido() });
   const gate = openGate({ store, socketId: 's9', setTimer: () => ({ unref() {} }) });
   assert.equal(gate.authenticate(uno.ticket).accountId, 'ana');
   // Un segundo ticket no puede cambiar de cuenta en el mismo socket.
@@ -186,7 +189,7 @@ test('un socket autenticado no cuenta para el tope', () => {
   const store = createTicketStore();
   const registry = createGateRegistry({ maxPending: 1, maxPendingPerOrigin: 1 });
   const s1 = fakeSocket();
-  const ticket = store.issue({ accountId: 'ana', studioId: 'st_x' });
+  const ticket = store.issue({ accountId: 'ana', studioId: 'st_x' , connectionNonce: nonceValido() });
   const gate1 = openGate({ store, socketId: 'a', close: s1.close, setTimer: () => ({ unref() {} }) });
   gate1.authenticate(ticket.ticket);
   registry.add('a', gate1);
@@ -276,15 +279,16 @@ test('con el nonce correcto el ticket se gasta y no se reusa', () => {
 
 test('un ticket sin nonce no exige nonce (vía URL)', () => {
   const { store } = gateConNonce();
-  const { ticket } = store.issue({ accountId: 'ana', studioId: 'st_x' });
+  const { ticket } = store.issue({ accountId: 'ana', studioId: 'st_x' , connectionNonce: nonceValido() });
   assert.ok(store.redeemIfMatch(ticket, { connectionNonce: undefined }));
 });
 
 test('el ticket tampoco se gasta si el socket ya estaba cerrado', () => {
   const { store, gate } = gateConNonce();
-  const { ticket } = store.issue({ accountId: 'ana', studioId: 'st_x', connectionNonce: 'n' });
+  const nonce = nonceValido();
+  const { ticket } = store.issue({ accountId: 'ana', studioId: 'st_x', connectionNonce: nonce });
   gate.close(1000, 'por fuera');
-  assert.equal(gate.authenticate(ticket, 'n'), null);
+  assert.equal(gate.authenticate(ticket, nonce), null);
   assert.equal(store.size(), 1, 'un socket cerrado no consume el ticket de nadie');
 });
 
@@ -367,7 +371,7 @@ test('solo se reciclan los pendientes muertos por edad', () => {
 test('el cupo se libera cuando un pendiente se autentica', () => {
   const store = createTicketStore();
   const registry = createGateRegistry({ maxPending: 4, maxPendingPerOrigin: 1 });
-  const ticket = store.issue({ accountId: 'ana', studioId: 'st_x' });
+  const ticket = store.issue({ accountId: 'ana', studioId: 'st_x' , connectionNonce: nonceValido() });
   const gate = openGate({ store, socketId: 'a', setTimer: () => ({ unref() {} }) });
   registry.add('a', gate, { origin: '10.2.2.2' });
   assert.equal(registry.pendingFor('10.2.2.2'), 1);

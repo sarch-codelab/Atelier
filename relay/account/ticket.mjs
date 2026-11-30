@@ -68,6 +68,24 @@ import crypto from 'node:crypto';
 
 export const TICKET_BYTES = 32;
 export const TICKET_TTL_MS = 30_000;
+/**
+ * **El nonce es obligatorio.** Un ticket sin `connectionNonce` no se emite.
+ *
+ * No es una preferencia de estilo: el ticket viaja en la URL del handshake en
+ * las dos vías (en la principal solo sirve para pedir el `auth`). Si el ticket
+ * no exige nonce, quien lea esa URL puede abrir el socket antes que su dueño, y
+ * el nonce era justamente la defensa contra eso. Emitir tickets sin nonce es
+ * abrir un agujero por configción.
+ *
+ * `allowMissingNonce` existe **solo** para la vía URL de compatibilidad, que va
+ * desactivada por defecto y hay que pedirla explícitamente. Con `false` (lo
+ * normal), `issue()` lanza si le falta el nonce.
+ */
+export const NONCE_REQUIRED = true;
+/** Largo del nonce en caracteres base64url (24 bytes → 32 caracteres). */
+export const NONCE_LENGTH = 32;
+/** Un nonce solo puede ser base64url de ese largo: nada de cadenas inventadas. */
+export const NONCE_PATTERN = /^[A-Za-z0-9_-]{32}$/;
 /** Tope de cambios de ticket por sesión: más que eso es un bucle, no un fallo. */
 export const MAX_TICKET_MINTS_PER_SESSION = 10;
 
@@ -105,8 +123,24 @@ export function createTicketStore({ ttlMs = TICKET_TTL_MS, now = Date.now } = {}
    * El llamador (el relay) es quien validó el access token: acá no se aceptan
    * tokens, solo datos ya verificados.
    */
-  function issue({ accountId, studioId, deviceId = '', kind = 'phone', sessionId = '', connectionNonce = '' } = {}) {
+  function issue({
+    accountId,
+    studioId,
+    deviceId = '',
+    kind = 'phone',
+    sessionId = '',
+    connectionNonce = '',
+    /** Solo para la vía URL de compatibilidad (apagada por defecto). */
+    allowMissingNonce = !NONCE_REQUIRED,
+  } = {}) {
     if (!accountId || !studioId) throw new Error('ticket sin cuenta o sin Studio');
+    const nonce = String(connectionNonce || '');
+    if (NONCE_REQUIRED && !allowMissingNonce) {
+      if (!nonce) throw new Error('ticket sin connectionNonce: el nonce es obligatorio');
+      if (!NONCE_PATTERN.test(nonce)) {
+        throw new Error('connectionNonce con forma inválida: se esperan 32 caracteres base64url');
+      }
+    }
     purge();
     const value = createTicketValue();
     tickets.set(value, {
@@ -121,7 +155,9 @@ export function createTicketStore({ ttlMs = TICKET_TTL_MS, now = Date.now } = {}
       // pueda leer la URL (un sniffer TLS local) podría abrir el socket antes
       // que el cliente legítimo. Con él, ese atacante ve la URL pero no la
       // primera trama, que va cifrada hacia el servidor.
-      connectionNonce: String(connectionNonce),
+      connectionNonce: nonce,
+      /** Si el ticket exige nonce. Un ticket sin nonce no se emite salvo vía URL. */
+      requiresNonce: Boolean(nonce),
       expiresAt: now() + ttlMs,
       used: false,
     });

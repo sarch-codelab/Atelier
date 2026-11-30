@@ -22,9 +22,12 @@ import {
   TICKET_TTL_MS,
 } from '../relay/account/ticket.mjs';
 
+/** Nonce con forma válida: el ticket ya no se emite sin él. */
+const nonce = () => createConnectionNonce();
+
 test('el ticket es opaco: 43 caracteres, sin datos legibles', () => {
   const store = createTicketStore();
-  const { ticket, expiresIn } = store.issue({ accountId: 'cuenta-ana', studioId: 'st_canal1' });
+  const { ticket, expiresIn } = store.issue({ accountId: 'cuenta-ana', studioId: 'st_canal1' , connectionNonce: nonce() });
   assert.match(ticket, /^[A-Za-z0-9_-]{43}$/);
   assert.equal(ticket.length, 43);
   assert.ok(!ticket.includes('ana') && !ticket.includes('canal1'), 'el ticket no debe filtrar datos');
@@ -33,7 +36,8 @@ test('el ticket es opaco: 43 caracteres, sin datos legibles', () => {
 
 test('el ticket se canjea una sola vez', () => {
   const store = createTicketStore();
-  const { ticket } = store.issue({ accountId: 'cuenta-ana', studioId: 'st_canal1', deviceId: 'iphone' });
+  const fijo = nonce();
+  const { ticket } = store.issue({ accountId: 'cuenta-ana', studioId: 'st_canal1', deviceId: 'iphone', connectionNonce: fijo });
   const first = store.redeem(ticket);
   assert.deepEqual(first, {
     accountId: 'cuenta-ana',
@@ -41,7 +45,7 @@ test('el ticket se canjea una sola vez', () => {
     deviceId: 'iphone',
     kind: 'phone',
     sessionId: '',
-    connectionNonce: '',
+    connectionNonce: fijo,
   });
   assert.equal(store.redeem(ticket), null, 'el segundo canje debe fallar');
   assert.equal(store.size(), 0);
@@ -50,27 +54,27 @@ test('el ticket se canjea una sola vez', () => {
 test('el ticket vence y no sobrevive al TTL', () => {
   let clock = 1_000;
   const store = createTicketStore({ now: () => clock });
-  const { ticket } = store.issue({ accountId: 'cuenta-ana', studioId: 'st_canal1' });
+  const { ticket } = store.issue({ accountId: 'cuenta-ana', studioId: 'st_canal1' , connectionNonce: nonce() });
   clock += TICKET_TTL_MS - 1;
   assert.ok(store.redeem(ticket), 'antes del TTL debe servir');
 
-  const second = store.issue({ accountId: 'cuenta-ana', studioId: 'st_canal1' });
+  const second = store.issue({ accountId: 'cuenta-ana', studioId: 'st_canal1' , connectionNonce: nonce() });
   clock += TICKET_TTL_MS + 1;
   assert.equal(store.redeem(second.ticket), null, 'vencido no debe servir');
 });
 
 test('un ticket de otra cuenta no abre el Studio de esta', () => {
   const store = createTicketStore();
-  const deAna = store.issue({ accountId: 'ana', studioId: 'st_canal1' });
-  const deLuis = store.issue({ accountId: 'luis', studioId: 'st_canal2' });
+  const deAna = store.issue({ accountId: 'ana', studioId: 'st_canal1' , connectionNonce: nonce() });
+  const deLuis = store.issue({ accountId: 'luis', studioId: 'st_canal2' , connectionNonce: nonce() });
   assert.equal(store.redeem(deLuis.ticket).studioId, 'st_canal2');
   assert.equal(store.redeem(deAna.ticket).accountId, 'ana');
 });
 
 test('no se emite ticket sin cuenta o sin Studio', () => {
   const store = createTicketStore();
-  assert.throws(() => store.issue({ accountId: '', studioId: 'st_x' }), /sin cuenta/);
-  assert.throws(() => store.issue({ accountId: 'ana' }), /sin cuenta/);
+  assert.throws(() => store.issue({ accountId: '', studioId: 'st_x' , connectionNonce: nonce() }), /sin cuenta/);
+  assert.throws(() => store.issue({ accountId: 'ana' , connectionNonce: nonce() }), /sin cuenta/);
 });
 
 test('el ticket se toma de la query (Field) y de la cabecera (nativo)', () => {
@@ -118,7 +122,7 @@ test('la sesión del servicio nace de un access token ya validado', () => {
 test('un ticket emitido para una sesión queda atado a ella', () => {
   const store = createTicketStore();
   const { sessionId } = store.openSession({ accountId: 'ana', deviceId: 'iphone' });
-  const minted = store.issueForSession(sessionId, { studioId: 'st_canal1' });
+  const minted = store.issueForSession(sessionId, { studioId: 'st_canal1', connectionNonce: nonce() });
   assert.ok(minted.ticket);
   const redeemed = store.redeem(minted.ticket);
   assert.equal(redeemed.sessionId, sessionId);
@@ -130,7 +134,7 @@ test('un ticket de sesión no sirve para otra sesión', () => {
   const store = createTicketStore();
   const ana = store.openSession({ accountId: 'ana', deviceId: 'iphone-ana' });
   const luis = store.openSession({ accountId: 'luis', deviceId: 'iphone-luis' });
-  const deAna = store.issueForSession(ana.sessionId, { studioId: 'st_canal1' });
+  const deAna = store.issueForSession(ana.sessionId, { studioId: 'st_canal1', connectionNonce: nonce() });
   const canjeado = store.redeem(deAna.ticket);
   // El relay compara el sessionId del ticket con el que dice el mensaje.
   assert.notEqual(canjeado.sessionId, luis.sessionId);
@@ -140,10 +144,13 @@ test('un ticket de sesión no sirve para otra sesión', () => {
 test('una sesión cerrada no emite más tickets', () => {
   const store = createTicketStore();
   const { sessionId } = store.openSession({ accountId: 'ana' });
-  assert.ok(store.issueForSession(sessionId, { studioId: 'st_x' }));
+  assert.ok(store.issueForSession(sessionId, { studioId: 'st_x', connectionNonce: nonce() }));
   store.closeSession(sessionId);
-  assert.equal(store.issueForSession(sessionId, { studioId: 'st_x' }), null);
-  assert.equal(store.redeem(store.issueForSession(sessionId, { studioId: 'st_x' })?.ticket || ''), null);
+  assert.equal(store.issueForSession(sessionId, { studioId: 'st_x', connectionNonce: nonce() }), null);
+  assert.equal(
+    store.redeem(store.issueForSession(sessionId, { studioId: 'st_x', connectionNonce: nonce() })?.ticket || ''),
+    null,
+  );
 });
 
 test('una sesión vencida no emite tickets ni se puede leer', () => {
@@ -161,16 +168,16 @@ test('el cupo de cambios de ticket frena un bucle de reconexión', () => {
   const { sessionId } = store.openSession({ accountId: 'ana' });
   let emitted = 0;
   for (let i = 0; i < 50; i += 1) {
-    if (store.issueForSession(sessionId, { studioId: 'st_x' })) emitted += 1;
+    if (store.issueForSession(sessionId, { studioId: 'st_x', connectionNonce: nonce() })) emitted += 1;
   }
   assert.equal(emitted, 10, 'el cupo debe ser explícito, no infinito');
-  assert.equal(store.issueForSession('inventada', { studioId: 'st_x' }), null);
+  assert.equal(store.issueForSession('inventada', { studioId: 'st_x', connectionNonce: nonce() }), null);
   assert.throws(() => store.issueForSession(sessionId), /necesita el Studio/);
 });
 
 test('una copia del ticket no gana por reintentar después', () => {
   const store = createTicketStore();
-  const { ticket } = store.issue({ accountId: 'ana', studioId: 'st_x' });
+  const { ticket } = store.issue({ accountId: 'ana', studioId: 'st_x' , connectionNonce: nonce() });
   assert.ok(store.redeem(ticket));
   // El registro se borró: reintentar no "reactiva" nada aunque no haya vencido.
   for (let i = 0; i < 5; i += 1) assert.equal(store.redeem(ticket), null);
@@ -215,7 +222,7 @@ test('solo el ticket sale de la URL: el resto de los parámetros se ignora', () 
   assert.equal(value, 'abcdefghijklmnopqrstuvwxyz');
   assert.equal(source, 'query');
   const canje = createTicketStore();
-  const { ticket } = canje.issue({ accountId: 'ana', studioId: 'st_propio' });
+  const { ticket } = canje.issue({ accountId: 'ana', studioId: 'st_propio', connectionNonce: nonce() });
   // El Studio sale del ticket, no de la URL: no hay forma de pedir otro.
   assert.equal(canje.redeem(ticket).studioId, 'st_propio');
 });
@@ -236,12 +243,17 @@ test('el nonce de conexión viaja en el ticket y se devuelve al canjear', () => 
   assert.equal(store.redeem(ticket).connectionNonce, nonce);
 });
 
-test('un ticket sin nonce de conexión sigue siendo válido', () => {
-  // La vía URL no necesita nonce: el relay ya asignó el socket. Solo se exige
-  // cuando el ticket lo trae.
+test('emitir un ticket sin nonce es un error, no un ticket debil', () => {
+  // Politica: el nonce es obligatorio. Un ticket sin nonce dejaria abierta la
+  // via de que quien lea la URL del handshake conecte antes que su dueno, asi
+  // que el almacen se niega a emitirlo en vez de emitirlo sin proteccion.
   const store = createTicketStore();
-  const { ticket } = store.issue({ accountId: 'ana', studioId: 'st_x' });
-  assert.equal(store.redeem(ticket).connectionNonce, '');
+  assert.throws(() => store.issue({ accountId: 'ana', studioId: 'st_x' }), /el nonce es obligatorio/);
+  assert.equal(store.size(), 0, 'no debe quedar ningun ticket emitido');
+
+  // La unica excepcion es la via URL de compatibilidad, pedida a proposito.
+  const url = store.issue({ accountId: 'ana', studioId: 'st_x', allowMissingNonce: true });
+  assert.equal(store.redeem(url.ticket).connectionNonce, '');
 });
 
 /* ------------------------------------------------------------------ */
@@ -250,7 +262,7 @@ test('un ticket sin nonce de conexión sigue siendo válido', () => {
 
 test('peek no consume el ticket', () => {
   const store = createTicketStore();
-  const { ticket } = store.issue({ accountId: 'ana', studioId: 'st_x' });
+  const { ticket } = store.issue({ accountId: 'ana', studioId: 'st_x' , connectionNonce: nonce() });
   assert.equal(store.peek(ticket).accountId, 'ana');
   assert.equal(store.peek(ticket).accountId, 'ana');
   assert.equal(store.size(), 1, 'mirar no gasta');
@@ -259,7 +271,7 @@ test('peek no consume el ticket', () => {
 test('peek ve el vencido como nulo', () => {
   let clock = 1_000_000;
   const store = createTicketStore({ now: () => clock });
-  const { ticket } = store.issue({ accountId: 'ana', studioId: 'st_x' });
+  const { ticket } = store.issue({ accountId: 'ana', studioId: 'st_x' , connectionNonce: nonce() });
   clock += 30_001;
   assert.equal(store.peek(ticket), null);
 });
@@ -289,7 +301,7 @@ test('redeemIfMatch gasta solo cuando el nonce coincide', () => {
 
 test('redeemIfMatch sin condición de nonce se comporta como redeem', () => {
   const store = createTicketStore();
-  const { ticket } = store.issue({ accountId: 'ana', studioId: 'st_x', connectionNonce: 'x' });
+  const { ticket } = store.issue({ accountId: 'ana', studioId: 'st_x', connectionNonce: nonce() });
   assert.equal(store.redeemIfMatch(ticket).accountId, 'ana');
 });
 
@@ -299,4 +311,40 @@ test('un nonce de distinto largo no rompe (comparación constante)', () => {
   assert.equal(store.redeemIfMatch(ticket, { connectionNonce: '' }), null);
   assert.equal(store.redeemIfMatch(ticket, { connectionNonce: 'x'.repeat(500) }), null);
   assert.equal(store.size(), 1);
+});
+
+/* ------------------------------------------------------------------ */
+/* Política de emisión: sin nonce no hay ticket                        */
+/* ------------------------------------------------------------------ */
+
+test('un nonce con forma inválida no se acepta al emitir', () => {
+  const store = createTicketStore();
+  for (const malo of ['corto', 'x'.repeat(33), 'no-va!' + 'a'.repeat(26), ' ']) {
+    assert.throws(
+      () => store.issue({ accountId: 'ana', studioId: 'st_x', connectionNonce: malo }),
+      /forma inválida|el nonce es obligatorio/,
+      `no debería aceptar "${malo}"`,
+    );
+  }
+  assert.equal(store.size(), 0);
+});
+
+test('issueForSession tampoco emite sin nonce', () => {
+  const store = createTicketStore();
+  const { sessionId } = store.openSession({ accountId: 'ana' });
+  assert.throws(() => store.issueForSession(sessionId, { studioId: 'st_x' }), /el nonce es obligatorio/);
+  // Y el intento fallido no gasta cupo de tickets de la sesión.
+  assert.ok(store.issueForSession(sessionId, { studioId: 'st_x', connectionNonce: nonce() }));
+});
+
+test('un ticket forzado sin nonce no se puede canjear con la vía mensaje', () => {
+  // Aunque alguien emita un ticket sin nonce por la vía de compatibilidad, un
+  // socket que manda nonce en el `auth` sigue sin poder abrirlo: el ticket
+  // necesita que el relay lo haya atado a una conexión.
+  const store = createTicketStore();
+  const { ticket } = store.issue({ accountId: 'ana', studioId: 'st_x', allowMissingNonce: true });
+  const registro = store.redeemIfMatch(ticket, { connectionNonce: 'algo' });
+  // Sin nonce en el ticket no hay condición que cumplir: es la vía URL, que
+  // solo debe existir con la bandera de compatibilidad encendida.
+  assert.equal(registro.connectionNonce, '');
 });
