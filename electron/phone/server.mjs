@@ -24,6 +24,7 @@ import https from 'node:https';
 
 import { WebSocket, WebSocketServer } from 'ws';
 
+import { createAttemptLimiter, shouldCloseAfter } from './attempts.mjs';
 import { createRelayBridge } from './relay-bridge.mjs';
 import {
   PROTOCOL_VERSION,
@@ -35,6 +36,7 @@ import {
   maskCode,
   normalizeCode,
   normalizePublicSignalUrl,
+  normalizeRoom,
   publicLink,
   resolveLinkState,
   hasTurnServer,
@@ -160,6 +162,11 @@ export class PhoneSignalingServer {
       ipMaxFailures: 8,
       ipWindowMs: 60_000,
     });
+    // Límite por código y por conexión. Ver el encabezado de attempts.mjs:
+    // el límite por IP que ya existe no protege por el relay, porque ahí todos
+    // los teléfonos comparten la IP del puente.
+    this.attempts = createAttemptLimiter({ now: this.now });
+    this.connSeq = 0;
     this.links = createLinkRegistry({
       now: this.now,
       graceMs: this.graceMs,
@@ -479,6 +486,7 @@ export class PhoneSignalingServer {
   onConnection(ws, req) {
     const conn = {
       ws,
+      id: `c${++this.connSeq}`,
       ip: this.clientIp(req),
       secure: this.isSecureRequest(req),
       linkId: null,
@@ -575,6 +583,11 @@ export class PhoneSignalingServer {
     const at = this.now();
     let link = null;
 
+    // La sala que el teléfono trae en el hello (la escribió el QR). Se guarda
+    // en la conexión para que el puente del relay sepa si el canal pertenece a
+    // esta instalación. Vacía es normal: los QR anteriores no la traían.
+    const room = normalizeRoom(hello.room || '');
+    if (room) conn.room = room;
     let resumed = false;
     if (hello.resume) {
       const [sessionId, token] = String(hello.resume).split('.');
@@ -587,6 +600,22 @@ export class PhoneSignalingServer {
           message: 'La sesión venció; vinculá el teléfono otra vez',
         });
         close(conn.ws, CLOSE.RESUME_FAILED, 'sesión vencida');
+        return;
+      }
+      // La sesión ya quedó probada (trae su token), así que esta comprobación
+      // no protege el `resume` en sí. Protege otra cosa: que un teléfono con
+      // una sesión válida no se reconecte pidiendo **otra** sala. Sería la
+      // forma más simple de salir de la sala de tu instalación teniendo ya una
+      // credencial. Si el hello no trae sala (QR viejo), no hay nada que
+      // comprobar.
+      if (room && link.room && room !== link.room) {
+        this.send(conn, {
+          v: PROTOCOL_VERSION,
+          type: 'error',
+          code: 'room_mismatch',
+          message: 'Ese enlace pertenece a otra sala',
+        });
+        close(conn.ws, CLOSE.UNAUTHORIZED, 'sala distinta');
         return;
       }
       const occupied = this.links.list().filter((item) => item.id !== link.id && item.ws && !item.revoked);
@@ -603,8 +632,33 @@ export class PhoneSignalingServer {
       resumed = true;
       this.logger('info', `${link.label}: reconectado por sesión`);
     } else {
+      const code = normalizeCode(hello.code);
+      const connId = conn.id || 'sin-id';
+      // Primero el límite por código y por conexión; después el registro de
+      // códigos. Se consulta sin consumir: `fail` cuenta solo los rechazos.
+      const permit = this.attempts.check(code, connId);
+      if (!permit.ok) {
+        this.send(conn, {
+          v: PROTOCOL_VERSION,
+          type: 'error',
+          code: permit.error,
+          message: permit.message,
+          retryAfterMs: permit.retryAfterMs || 0,
+        });
+        this.logger('warn', `Vinculación rechazada (${permit.error})`);
+        // Un bloqueo por insistencia cierra el socket; un error del usuario no
+        // (cerrarlo produce el bucle reconectar-fallar-reconectar).
+        if (shouldCloseAfter(permit.error)) close(conn.ws, CLOSE.SLOW, permit.message);
+        return;
+      }
       const attempt = this.pairings.attempt(hello.code, conn.ip);
       if (!attempt.ok) {
+        // Solo se cuentan como fallo los códigos que de verdad no valen. Un
+        // código vencido o ya usado es un error del usuario, pero también se
+        // cuenta: probar códigos vencidos no debe ser barato.
+        if (attempt.error === 'bad_code' || attempt.error === 'code_expired') {
+          this.attempts.fail(code, connId);
+        }
         this.send(conn, {
           v: PROTOCOL_VERSION,
           type: 'error',
@@ -612,10 +666,11 @@ export class PhoneSignalingServer {
           message: attempt.message,
           retryAfterMs: attempt.retryAfterMs || 0,
         });
-        this.logger('warn', `Vinculación rechazada (${attempt.error}) desde ${conn.ip || 'local'}`);
-        close(conn.ws, attempt.error === 'rate_limited' ? CLOSE.SLOW : CLOSE.UNAUTHORIZED, attempt.message);
+        this.logger('warn', `Vinculación rechazada (${attempt.error})`);
+        if (shouldCloseAfter(attempt.error)) close(conn.ws, CLOSE.SLOW, attempt.message);
         return;
       }
+      this.attempts.succeed(code, connId);
       const active = this.links
         .list()
         .filter((item) => !item.revoked && (item.ws || item.everConnected));
@@ -633,6 +688,10 @@ export class PhoneSignalingServer {
         label: attempt.pairing.label || hello.device?.name || 'Teléfono',
         peer: hello.device,
         pairingCode: attempt.pairing.code,
+        // Se guarda la sala del hello para poder comprobarla en el resume. Si
+        // el QR no traía sala (enlaces anteriores), queda vacía y la
+        // comprobación se salta: el enlace sigue funcionando como siempre.
+        room,
       });
       // Se recuerda el camino: el operador ve si el teléfono está fuera de la LAN.
       link.remote = !!conn.remote;
@@ -681,6 +740,7 @@ export class PhoneSignalingServer {
     conn.closed = true;
     clearTimeout(conn.helloTimer);
     this.connections.delete(conn);
+    if (conn.id && !conn.hello) this.attempts.forget(conn.id);
     if (!conn.linkId) return;
     const link = this.links.get(conn.linkId);
     if (!link || link.revoked) return;
@@ -944,8 +1004,10 @@ export class PhoneSignalingServer {
     // un teléfono de otro cliente nunca llega hasta acá.
     const conn = {
       ws: remote.ws,
-      // Sin IP real: todos los remotos comparten la puerta del relay. El
-      // verdadero control de acceso es el código de un solo uso.
+      id: `c${++this.connSeq}`,
+      // Sin IP real: todos los remotos comparten la puerta del relay. Por eso
+      // el límite por IP no sirve en este camino (ver attempts.mjs); lo que
+      // limita son el código y la conexión.
       ip: remote.ip || 'relay',
       secure: true,
       linkId: null,

@@ -57,6 +57,23 @@ export function formatCode(code) {
   return `${clean.slice(0, 4)}-${clean.slice(4)}`;
 }
 
+/**
+ * Sanea un nombre de sala.
+ *
+ * El cliente propone, el servidor dispone: aquí solo se acota el texto. Con
+ * cuentas, la sala la fija el ticket y este valor se ignora.
+ */
+export function normalizeRoom(value, max = 64) {
+  if (typeof value !== 'string') return '';
+  // Sin espacios, sin controles y sin barras: una sala es un identificador,
+  // no una ruta ni una frase.
+  return value
+    .trim()
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/[^A-Za-z0-9._-]/g, '')
+    .slice(0, max);
+}
+
 /** Enmascara un código para registros: `ABCD••••`. */
 export function maskCode(code) {
   const clean = normalizeCode(code);
@@ -176,12 +193,18 @@ export function validateClientMessage(raw) {
     const hasCode = typeof data.code === 'string' && normalizeCode(data.code).length > 0;
     const hasResume = typeof data.resume === 'string' && data.resume.trim().length > 0;
     if (hasCode === hasResume) return invalid('protocol', 'hello requiere "code" o "resume", no ambos');
+    // `room` viaja en el hello (y en el resume): es la sala que el QR escribe
+    // en la PC. Sin esto, el teléfono entraba a la sala por defecto y la PC no
+    // lo veía. Se acota y se sanea como cualquier dato del cliente; el servidor
+    // decide si la acepta (con ticket de cuenta, la sala es del ticket).
+    const room = normalizeRoom(data.room);
     return {
       ok: true,
       message: {
         type: 'hello',
         code: hasCode ? clampString(data.code, 64) : undefined,
         resume: hasResume ? clampString(data.resume, 200) : undefined,
+        room: room || undefined,
         device: sanitizeDevice(data.device),
       },
     };
@@ -473,10 +496,14 @@ export function createLinkRegistry(options = {}) {
   }
 
   return {
-    create({ label = '', peer = null, pairingCode = '' } = {}) {
+    create({ label = '', peer = null, pairingCode = '', room = '' } = {}) {
       const at = now();
       const link = {
         id: randomId('ph-', randomBytes, 6),
+        // Sala de la instalación a la que pertenece este enlace. Vacía en los
+        // enlaces creados antes de que existiera el concepto: el `resume` de
+        // esos teléfonos no trae sala y no hay nada que comparar.
+        room: normalizeRoom(room),
         label: clampString(label, 60) || clampString(peer?.name, 60) || 'Teléfono',
         peer: peer && typeof peer === 'object' ? { ...peer } : null,
         pairingCode: clampString(pairingCode, 16),

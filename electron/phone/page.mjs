@@ -92,10 +92,25 @@ export function phonePageHtml() {
 <script>
 (function () {
   'use strict';
+  // Códigos de cierre que significan "esta sesión no vuelve" (CLOSE en
+  // server.mjs). Reintentar con resume después de uno de estos era el bucle
+  // infinito: el servidor responde resume_failed y el teléfono vuelve a
+  // intentar. 4403 = EXPIRED (venció la sesión), 4404 = RESUME_FAILED,
+  // 4410 = REPLACED (otro teléfono tomó el enlace).
+  //
+  // No están aquí: 4409 CAPACITY (el enlace sigue vivo, solo no hay cupo para
+  // otra sesión) ni 4412 SLOW (insistencia; reconectar más tarde es válido).
+  var SESSION_DEAD = {
+    4401: 'No vinculado',
+    4403: 'Sesión vencida',
+    4404: 'Sesión vencida',
+    4410: 'Otra sesión tomó el enlace',
+  };
+  var MAX_RETRIES = 5;
   var $ = function (id) { return document.getElementById(id); };
   var state = {
     ws: null, pc: null, local: null, linkId: null, sessionId: null, token: null,
-    wsUrl: '', code: '', pcId: '', pendingPcId: '', lastPingId: 0, pingAt: 0,
+    wsUrl: '', code: '', room: '', pcId: '', pendingPcId: '', lastPingId: 0, pingAt: 0,
     lastOfferAt: 0, offerCount: 0, retry: 0, retryTimer: 0, closedByUser: false,
     candidates: [], ice: [], statsTimer: 0, lastSent: { frames: 0, bytes: 0, at: 0 },
   };
@@ -107,13 +122,57 @@ export function phonePageHtml() {
     if (qs && /^wss?:\\/\\//i.test(qs)) return qs;
     var fromHash = location.hash.match(/[#&]ws=([^&]+)/);
     if (fromHash) { try { return decodeURIComponent(fromHash[1]); } catch (e) {} }
+    var fromToken = tokenField('ws');
+    if (/^wss?:\\/\\//i.test(fromToken)) return fromToken;
     var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     return proto + '//' + location.host + '/signal';
   }
   function currentCode() {
     var p = new URLSearchParams(location.search);
-    var c = p.get('c') || (location.hash.match(/[#&]c=([A-Za-z0-9]+)/) || [])[1] || '';
+    var c = p.get('c') || (location.hash.match(/[#&]c=([A-Za-z0-9]+)/) || [])[1] || tokenField('code');
     return c.replace(/[\\s\\-]/g, '').toUpperCase();
+  }
+
+  /**
+   * El QR trae un token en el hash pt=: base64url de {v, ws, code, label, room}.
+   *
+   * Antes el teléfono **no lo leía**. El enlace del QR funcionaba de casualidad
+   * porque ws y code también viajaban en la query, pero room se perdía: el
+   * hello caía en la sala por defecto mientras la PC esperaba en la suya. Con
+   * una sola instalación no se notaba; con dos, el teléfono entraba a la sala
+   * equivocada (o a ninguna).
+   *
+   * atob está en todas partes y no agrega dependencias. El token es de
+   * lectura: si está roto, se sigue con la query como antes.
+   */
+  function pairingToken() {
+    var match = location.hash.match(/[#&]pt=([A-Za-z0-9_-]+)/);
+    if (!match) return null;
+    var b64 = match[1].replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4) b64 += '=';
+    try {
+      var json = decodeURIComponent(escape(atob(b64)));
+      var data = JSON.parse(json);
+      return data && typeof data === 'object' ? data : null;
+    } catch (e) { return null; }
+  }
+
+  /** Sala del QR. Vacía si el enlace es anterior a que existiera la sala. */
+  function currentRoom() {
+    var token = pairingToken();
+    var fromToken = token && typeof token.room === 'string' ? token.room : '';
+    if (fromToken) return fromToken.trim().slice(0, 64);
+    var p = new URLSearchParams(location.search);
+    var qs = (p.get('room') || '').trim();
+    if (qs) return qs.slice(0, 64);
+    return (location.hash.match(/[#&]room=([^&]+)/) || [])[1] || '';
+  }
+
+  /** El token también puede traer ws y code; la query manda si existe. */
+  function tokenField(name) {
+    var token = pairingToken();
+    var value = token && typeof token[name] === 'string' ? token[name] : '';
+    return value;
   }
 
   function netLabel() {
@@ -154,7 +213,7 @@ export function phonePageHtml() {
 
   function mixedContentIssue(url) {
     if (window.location.protocol !== 'https:') return null;
-    if (!/^ws:\/\//i.test(String(url || ''))) return null;
+    if (!/^ws:\\/\\//i.test(String(url || ''))) return null;
     return {
       code: 'mixed-content',
       title: 'Señalización bloqueada',
@@ -229,17 +288,40 @@ export function phonePageHtml() {
     };
     ws.onclose = function (event) {
       if (state.closedByUser) { setState('bad', 'Desconectado'); return; }
+      // Se cayó antes de tener sesión: no hay nada que reanudar. Antes se
+      // reintentaba con un resume vacío en bucle infinito, y el servidor
+      // respondía resume_failed para siempre sin que nadie se enterara.
       if (!state.sessionId) {
         setState('bad', 'No vinculado');
         say('pairMsg', event.reason || 'No se pudo vincular', 'err');
         showPair();
         return;
       }
+      // La sesión ya no sirve: reintentar no la va a revivir. Se deja de
+      // reintentar, se limpia y se pide un código nuevo. Los códigos de cierre
+      // son los de CLOSE en server.mjs.
+      if (SESSION_DEAD[event.code]) {
+        state.sessionId = null; state.token = null;
+        setState('bad', SESSION_DEAD[event.code]);
+        say('liveMsg', event.reason || 'La sesión venció', 'err');
+        showPair();
+        return;
+      }
       setState('wait', 'Reconectando…');
       state.retry += 1;
+      // Tope de reintentos: si el servicio no vuelve, insistir cada ocho
+      // segundos toda la tarde no arregla nada y gasta batería. Se avisa y se
+      // ofrece el botón de reconectar.
+      if (state.retry > MAX_RETRIES) {
+        setState('bad', 'Sin conexión');
+        say('liveMsg', 'No se pudo reconectar. Revisá la red y tocá Reintentar.', 'err');
+        return;
+      }
       var delay = Math.min(8000, 800 * state.retry);
       state.retryTimer = setTimeout(function () {
-        connect({ v: 1, type: 'hello', resume: state.sessionId + '.' + state.token, device: device() });
+        var again = { v: 1, type: 'hello', resume: state.sessionId + '.' + state.token, device: device() };
+        if (state.room) again.room = state.room;
+        connect(again);
       }, delay);
     };
   }
@@ -454,7 +536,13 @@ export function phonePageHtml() {
     var ok = await startCamera();
     if (!ok) { $('pairBtn').disabled = false; return; }
     state.wsUrl = currentWs();
+    state.room = currentRoom();
+    // La sala va en el primer hello. El servidor la usa cuando no hay ticket
+    // de cuenta: sin ella, el teléfono cae en la sala por defecto y la PC no
+    // lo ve. Los QR anteriores a la sala no la traen y el servidor resuelve
+    // como siempre.
     var hello = { v: 1, type: 'hello', code: code, device: device() };
+    if (state.room) hello.room = state.room;
     state.sessionId = null;
     connect(hello);
     showLive();

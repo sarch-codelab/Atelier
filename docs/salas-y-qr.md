@@ -131,15 +131,68 @@ Hoy cualquiera puede mandar `hello` a esa sala y el host recibe `phone-joined`
 (medido). Mientras `/signal` siga siendo compatible, esa sala necesita un límite
 de intentos propio. Está pendiente y anotado.
 
-## 7. Orden propuesto
+## 7. Lo que se hizo (y lo que falta)
 
-1. **Relay**: límite de intentos en `/signal` para la sala pública (sin cambiar
-   el protocolo).
-2. **Los dos clientes**: leer `#pt=`, mandar `room` en el `hello`, repetirlo al
-   reconectar. Es el mismo cambio en ambos.
-3. **Probar juntos** lo de §5, con dos instalaciones de verdad y un QR viejo.
-4. **Recién después**, el contrato de cuentas de
-   [`contrato-field.md`](contrato-field.md).
+### 7.1 Límite de intentos (hecho)
 
-El paso 4 depende del 2: no tiene sentido atar salas a cuentas si el cliente
-todavía no manda la sala.
+`electron/phone/attempts.mjs`, con nueve pruebas propias:
+
+| Límite | Valor | Qué frena |
+| --- | --- | --- |
+| Por **código** | 5 fallos / 5 min desde el primer fallo | Fuerza bruta contra ese código |
+| Por **conexión** | 8 fallos | Un teléfono probando en bucle |
+| Por **IP** (ya existía) | 8 fallos / 60 s | Un equipo de la LAN |
+
+**Hallazgo importante:** el límite por IP **no protege por el relay**. El puente
+reporta `conn.ip = 'relay'` para todos los teléfonos del mundo, así que ocho
+fallos de un extraño dejan sin vincular a todos los demás durante un minuto, y
+al atacante no lo frenan (comparte la misma clave). Por eso los ejes reales son
+el código y la conexión; el de IP queda como estaba para la LAN.
+
+Ninguno de los tres detiene un ataque distribuido. Sumados hacen que adivinar un
+código de 40 bits no sea una vía práctica; no prometen más que eso.
+
+También se corrigió el **bucle del teléfono**: si la sesión no vuelve
+(`4403`, `4404`, `4410`), deja de reintentar en vez de reconectar cada ocho
+segundos para siempre. Y hay un tope de 5 reintentos con aviso al usuario, en
+lugar de insistir toda la tarde.
+
+### 7.2 Salas en los dos clientes (hecho en el teléfono; la PC ya la escribía)
+
+El QR ya llevaba `room`, pero se perdía en tres lugares:
+
+1. la página del teléfono **no leía `#pt=`** (ni `ws` ni `code` ni `room`);
+2. `validateClientMessage` **descartaba `room`** al validar el `hello`;
+3. el `resume` **no llevaba sala**.
+
+Los tres corregidos. La sala se sanea (`normalizeRoom`: solo `A-Z a-z 0-9 . _ -`,
+64 caracteres) y con ticket de cuenta **se ignora**: la sala la decide el ticket,
+no el cliente.
+
+Compatibilidad: un QR sin `room` sigue vinculando como antes; el servidor no
+exige el campo y hay una prueba con ese caso.
+
+### 7.3 El bug que apareció de paso
+
+Arreglando esto salió un defecto grave y **anterior a este trabajo**: el regex
+de contenido mixto de `page.mjs` había perdido un escape al pasar por el
+template literal, y quedaba `/^ws:///i` — que **no compila**. La página del
+teléfono entera lanzaba `SyntaxError` y no cargaba. Lo introdujo `acd32e5`; en
+`main` no está porque `mixedContentIssue` no existía ahí.
+
+`tests/phone-page.test.mjs` ahora ejecuta el HTML **renderizado** (no el fuente)
+y compila su JS con `vm.Script`. Eso lo había atrapado en el acto.
+
+### 7.4 Lo que falta
+
+- **Probado con relay y WebSockets reales** (`tests/relay-rooms.test.mjs`): dos
+  instalaciones, aislamiento, reconexión en la sala correcta, QR viejo.
+- **No probado en dos máquinas físicas ni con la app de Field.** Las pruebas
+  usan el cliente de referencia y `PhoneService` en el mismo proceso. Falta el
+  recorrido con dos `.exe` reales y un teléfono de verdad — y eso es lo que
+  desbloquea fusionar.
+- El **límite en `/signal` del relay** (la sala pública) no se tocó: el relay
+  sigue sin límite propio ahí. Lo que se agregó es el límite del **servidor de
+  la PC**, que es donde se valida el código. Si el relay debe limitar por sí
+  mismo (antes de que el mensaje llegue a la PC), es otro trabajo y está
+  anotado.
