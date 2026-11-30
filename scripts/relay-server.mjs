@@ -25,16 +25,27 @@
  * URL `wss://`. Un solo proceso aguanta cientos de teléfonos; el límite real
  * es el ancho de banda del TURN, no el relay.
  *
- * Reglas:
- *  - el host presenta un secreto en la cabecera `authorization: Bearer …`;
- *  - los teléfonos entran sin secreto, pero solo desde el origen permitido;
- *  - un socket lento o un frame grande se descarta en vez de acumular memoria.
+ * Autenticación (sin secretos en el .exe):
+ *  1. Cada instalación pide un token al relay con un desafío firmado:
+ *       register.challenge → relay verifica la firma de la clave pública del
+ *       producto y devuelve un token de esa instalación (sala propia).
+ *     El .exe solo lleva la CLAVE PÚBLICA: no sirve para suplantar a nadie.
+ *  2. Ese token se guarda en la máquina y se presenta en cada conexión
+ *     (`authorization: Bearer`). No viaja al teléfono ni puede extraerse del
+ *     instalador.
+ *  3. Cada instalación tiene su propia sala (`inst-<hash>`): dos noticieros
+ *     nunca se cruzan, y un host no puede entrar a la sala de otro.
+ *  4. Los teléfonos no se autentican en el relay: su acceso lo decide la PC,
+ *     que es la dueña de la sesión y del código de un solo uso.
+ *  El antiguo secreto compartido (`PHONE_RELAY_SECRET`) sigue aceptándose solo
+ *  para desarrollo y pruebas.
  */
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import path from 'node:path';
 
 import { WebSocket, WebSocketServer } from 'ws';
 
@@ -44,6 +55,17 @@ const IDLE_TIMEOUT_MS = 120_000;
 const HELLO_TIMEOUT_MS = 10_000;
 /** Tope de teléfonos simultáneos por host. */
 const MAX_PHONES_PER_ROOM = 12;
+/** Vida del token de una instalación (se renueva sola sin intervención). */
+const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/** Un desafío sin usar se descarta a los 2 minutos. */
+const CHALLENGE_TTL_MS = 2 * 60 * 1000;
+/** Tope de tokens en memoria (más allá, se limpian los vencidos). */
+const MAX_TOKENS = 5000;
+/** Evita que con el desafío en la mano se pueda firmar en bucle. */
+const CHALLENGE_GLOBAL_PER_MIN = 120;
+const CHALLENGE_PER_IP_PER_MIN = 20;
+/** Alto de la sala pública de desarrollo (modo secreto compartido). */
+const DEFAULT_ROOM = 'atelier-phone';
 
 const args = process.argv.slice(2);
 const flag = (name) => args.includes(`--${name}`);
@@ -57,6 +79,19 @@ const host = value('host', '0.0.0.0');
 const tlsCert = value('tls-cert', '');
 const tlsKey = value('tls-key', '');
 const verbose = flag('verbose');
+const STATE_FILE = value('state-file', process.env.PHONE_RELAY_STATE || '');
+/**
+ * TURN de la infraestructura. Sus credenciales NO viajan en el instalador:
+ * la PC las pide acá y el relay las firma con el secreto compartido de coturn,
+ * que nunca sale del servidor. El teléfono recibe usuario+contraseña de vida
+ * corta, como corresponde.
+ */
+const TURN_URLS = String(process.env.PHONE_TURN_URLS || value('turn-urls', ''))
+  .split(',')
+  .map((item) => item.trim())
+  .filter(Boolean);
+const TURN_SECRET = String(process.env.PHONE_TURN_SECRET || value('turn-secret', ''));
+const TURN_TTL_SECONDS = Math.min(86_400, Math.max(60, Number(value('turn-ttl', '3600')) || 3600));
 const originList = String(
   value('origin', process.env.PHONE_ALLOWED_ORIGINS || 'https://atelier-graphics.vercel.app'),
 )
@@ -65,12 +100,173 @@ const originList = String(
   .filter(Boolean);
 
 /** El secreto se compara en tiempo constante y nunca se registra en logs. */
+/**
+ * Secreto compartido SOLO para desarrollo y pruebas. En producción no existe:
+ * las instalaciones se autentican con su propio token. Si está definido y es
+ * corto, es un error de configuración; si no está, el relay funciona con el
+ * registro por clave pública.
+ */
 const secret = String(process.env.PHONE_RELAY_SECRET || value('secret', ''));
 
-if (!secret || secret.length < 24) {
-  console.error('Falta PHONE_RELAY_SECRET (mínimo 24 caracteres).');
+if (secret && secret.length < 24) {
+  console.error('PHONE_RELAY_SECRET debe tener al menos 24 caracteres.');
   process.exit(1);
 }
+
+/**
+ * Instalaciones registradas y desafíos pendientes.
+ *
+ * Un token se guarda como hash: si alguien lee el archivo de estado del relay
+ * no obtiene credenciales usables. `installId` sale de la clave pública de la
+ * instalación, así que no identifica a la persona: es un id opaco y estable.
+ */
+const tokens = new Map(); // sha256(token) → { installId, expiresAt, createdAt }
+const challenges = new Map(); // nonce → { at, used }
+let challengeLog = []; // timestamps de desafíos emitidos (límite global)
+
+const hashToken = (token) => crypto.createHash('sha256').update(String(token)).digest('hex');
+
+const pruneTokens = (at = Date.now()) => {
+  for (const [hash, record] of tokens) {
+    if (record.expiresAt <= at) tokens.delete(hash);
+  }
+  // Si igual crece demasiado, se van los más viejos.
+  if (tokens.size > MAX_TOKENS) {
+    const ordered = [...tokens.entries()].sort((a, b) => a[1].createdAt - b[1].createdAt);
+    for (const [hash] of ordered.slice(0, tokens.size - MAX_TOKENS)) tokens.delete(hash);
+  }
+};
+
+const loadTokens = () => {
+  if (!STATE_FILE) return;
+  try {
+    const raw = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    const at = Date.now();
+    for (const [hash, record] of Object.entries(raw.tokens || {})) {
+      if (record && record.expiresAt > at && typeof record.installId === 'string') {
+        tokens.set(hash, record);
+      }
+    }
+    log('info', `estado cargado: ${tokens.size} instalación/es`);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') log('warn', `no se pudo leer el estado: ${error?.message || error}`);
+  }
+};
+
+const saveTokens = () => {
+  if (!STATE_FILE) return;
+  try {
+    pruneTokens();
+    fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
+    const out = { v: 1, tokens: Object.fromEntries(tokens) };
+    const tmp = `${STATE_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(out), { mode: 0o600 });
+    fs.renameSync(tmp, STATE_FILE);
+  } catch (error) {
+    log('warn', `no se pudo guardar el estado: ${error?.message || error}`);
+  }
+};
+
+/**
+ * Verifica que quien pide el token posee la clave privada de la instalación.
+ *
+ * Por qué esto y no un secreto de producto dentro del .exe: cualquier secreto
+ * que viaje en el instalador se puede extraer, y uno compartido sirve para
+ * suplantar a TODOS los clientes. En cambio, la clave privada de la instalación
+ * se genera en la máquina y nunca sale de ella. El relay comprueba la firma del
+ * desafío y emite un token atado a esa clave.
+ *
+ * Lo que esto garantiza: robar el .exe no da acceso, robar un token no permite
+ * renovarlo, y la sala de cada uno sale de su clave pública (nadie entra a la
+ * sala de otro). Lo que NO garantiza: que la instalación sea legítima. Por eso
+ * hay límites de registro por IP; el abuso posible es ocupar ancho de banda.
+ *
+ * Formato: { type:'register', role:'host', v:1,
+ *            installKey: <32 bytes b64>, challenge: <nonce>,
+ *            signature: <Ed25519(nonce)> }
+ */
+const verifyInstallation = ({ installKey, challenge, signature }) => {
+  let installPublic;
+  let challengeBytes;
+  let sig;
+  try {
+    installPublic = Buffer.from(String(installKey || ''), 'base64');
+    challengeBytes = Buffer.from(String(challenge || ''), 'base64url');
+    sig = Buffer.from(String(signature || ''), 'base64');
+  } catch {
+    return { ok: false, code: 'bad-encoding' };
+  }
+  if (installPublic.length !== 32 || !challengeBytes.length || sig.length !== 64) {
+    return { ok: false, code: 'bad-key' };
+  }
+
+  // ¿El desafío es uno que emitió este relay y todavía no se usó?
+  const pending = challenges.get(String(challenge || ''));
+  if (!pending || pending.used || Date.now() - pending.at > CHALLENGE_TTL_MS) {
+    return { ok: false, code: 'bad-challenge' };
+  }
+  pending.used = true;
+  challenges.delete(String(challenge));
+
+  // ¿Lo firmó la clave privada que corresponde a esa clave pública?
+  let valid = false;
+  try {
+    const key = crypto.createPublicKey({
+      key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), installPublic]),
+      format: 'der',
+      type: 'spki',
+    });
+    valid = crypto.verify(null, challengeBytes, key, sig);
+  } catch {
+    valid = false;
+  }
+  if (!valid) return { ok: false, code: 'bad-signature' };
+
+  // Id estable y opaco: sale de la clave pública, no de la persona.
+  const installId = `inst-${crypto.createHash('sha256').update(installPublic).digest('hex').slice(0, 24)}`;
+  return { ok: true, installId };
+};
+
+const issueChallenge = (ip) => {
+  const at = Date.now();
+  challengeLog = challengeLog.filter((when) => at - when < 60_000);
+  if (challengeLog.length >= CHALLENGE_GLOBAL_PER_MIN) return null;
+  const perIp = challengeLog.filter((entry) => entry.ip === ip).length;
+  if (perIp >= CHALLENGE_PER_IP_PER_MIN) return null;
+  const nonce = crypto.randomBytes(24).toString('base64url');
+  challenges.set(nonce, { at, used: false });
+  challengeLog.push({ at, ip });
+  // Limpieza de desafíos viejos.
+  for (const [key, record] of challenges) {
+    if (at - record.at > CHALLENGE_TTL_MS) challenges.delete(key);
+  }
+  return nonce;
+};
+
+const issueToken = (installId) => {
+  const token = crypto.randomBytes(32).toString('base64url');
+  const record = { installId, createdAt: Date.now(), expiresAt: Date.now() + TOKEN_TTL_MS };
+  tokens.set(hashToken(token), record);
+  pruneTokens();
+  saveTokens();
+  return { token, expiresAt: record.expiresAt };
+};
+
+/** Resuelve el `authorization: Bearer …` a una instalación (o al modo dev). */
+const authenticateHost = (presented) => {
+  const value = String(presented || '').replace(/^Bearer\s+/i, '');
+  if (!value) return { ok: false, code: 'no-token' };
+  // Modo desarrollo/pruebas: secreto compartido.
+  if (secret && secretMatches(value)) return { ok: true, installId: DEFAULT_ROOM, dev: true };
+  const record = tokens.get(hashToken(value));
+  if (!record) return { ok: false, code: 'bad-token' };
+  if (record.expiresAt <= Date.now()) {
+    tokens.delete(hashToken(value));
+    saveTokens();
+    return { ok: false, code: 'expired' };
+  }
+  return { ok: true, installId: record.installId, dev: false };
+};
 
 const log = (level, message) => {
   if (level !== 'info' || verbose) console.log(`[relay] ${message}`);
@@ -147,7 +343,11 @@ const createServer = () => {
     // Endpoint de salud para el balanceador/monitor.
     if (req.url === '/healthz') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, rooms: rooms.size }));
+      res.end(JSON.stringify({ ok: true, rooms: rooms.size, turn: !!(TURN_SECRET && TURN_URLS.length) }));
+      return;
+    }
+    if (req.url === '/turn' || req.url?.startsWith('/turn?')) {
+      server.emit('relayHttp', req, res);
       return;
     }
     res.writeHead(404);
@@ -161,6 +361,54 @@ const createServer = () => {
 
 const server = createServer();
 const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME_BYTES, clientTracking: false });
+
+/**
+ * Credenciales TURN temporales (coturn REST: usuario `<vence>:<nombre>` firmado
+ * con HMAC-SHA1). Solo se entregan a un host autenticado, y viven una hora: si
+ * alguien las captura, no sirven para siempre ni para otro.
+ */
+const turnCredentials = (installId) => {
+  if (!TURN_SECRET || !TURN_URLS.length) return null;
+  const expiry = Math.floor(Date.now() / 1000) + TURN_TTL_SECONDS;
+  const username = `${expiry}:${installId}`;
+  const credential = crypto.createHmac('sha1', TURN_SECRET).update(username).digest('base64');
+  return {
+    v: 1,
+    expiresAt: expiry * 1000,
+    urls: TURN_URLS,
+    username,
+    credential,
+  };
+};
+
+const handleHttp = (req, res) => {
+  const url = new URL(req.url || '/', 'http://127.0.0.1');
+  if (url.pathname === '/turn') {
+    // El token va en la cabecera, nunca en la URL (no queda en registros).
+    const auth = authenticateHost(req.headers.authorization);
+    if (!auth.ok) {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: auth.code }));
+      return;
+    }
+    const turn = turnCredentials(auth.installId);
+    if (!turn) {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'turn no configurado' }));
+      return;
+    }
+    res.writeHead(200, {
+      'content-type': 'application/json',
+      'cache-control': 'no-store',
+      'access-control-allow-origin': '*',
+      'access-control-allow-headers': 'authorization',
+    });
+    res.end(JSON.stringify({ ok: true, turn }));
+    log('info', `credenciales TURN emitidas (${auth.installId})`);
+    return;
+  }
+  server.emit('relayHttp', req, res);
+};
 
 server.on('upgrade', (req, socket, head) => {
   let url;
@@ -189,6 +437,7 @@ server.on('upgrade', (req, socket, head) => {
 wss.on('connection', (ws, req) => {
   // Se guarda para el registro del host; nunca se registra en logs.
   ws.atelierAuth = req.headers.authorization || '';
+  ws.atelierIp = String(req.socket?.remoteAddress || '');
   ws.atelierRoom = null;
   ws.atelierChannel = null;
   ws.atelierRole = null;
@@ -243,7 +492,23 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
-    /* ---------------- host: registro ---------------- */
+    /* ---------------- instalaciones: desafío y token ---------------- */
+    //
+    // El .exe no lleva secretos: pide un desafío, lo firma con la clave que
+    // sembró al instalarse y recibe un token propio. El relay no guarda el
+    // token, solo su hash.
+    if (message.type === 'register' && message.role === 'challenge') {
+      const nonce = issueChallenge(ws.atelierIp || '');
+      if (!nonce) {
+        send(ws, { v: PROTOCOL, type: 'error', message: 'demasiados registros; esperá un momento' });
+        closeSocket(ws, 1008, 'límite de registros');
+        return;
+      }
+      send(ws, { v: PROTOCOL, type: 'challenge', nonce });
+      return;
+    }
+
+    /* ---------------- host: registro con token ---------------- */
     if (message.type === 'register') {
       if (ws.atelierRole) {
         send(ws, { v: PROTOCOL, type: 'error', message: 'ya registrado' });
@@ -254,13 +519,34 @@ wss.on('connection', (ws, req) => {
         closeSocket(ws, 1008, 'los teléfonos no se registran: envían hello');
         return;
       }
-      const presented = String(ws.atelierAuth || '').replace(/^Bearer\s+/i, '');
-      if (!secretMatches(presented)) {
-        log('warn', 'registro de host rechazado: secreto inválido');
-        closeSocket(ws, 1008, 'secreto inválido');
+
+      // Camino nuevo: el host firma el desafío y recibe su token.
+      let auth = authenticateHost(ws.atelierAuth);
+      if (!auth.ok && message.installKey && message.challenge && message.signature) {
+        const verified = verifyInstallation(message);
+        if (verified.ok) {
+          const issued = issueToken(verified.installId);
+          send(ws, {
+            v: PROTOCOL,
+            type: 'token',
+            token: issued.token,
+            expiresAt: issued.expiresAt,
+          });
+          auth = { ok: true, installId: verified.installId, dev: false };
+        } else {
+          log('warn', `registro de host: firma rechazada (${verified.code})`);
+        }
+      }
+      if (!auth.ok) {
+        log('warn', `registro de host rechazado: ${auth.code}`);
+        send(ws, { v: PROTOCOL, type: 'error', code: auth.code, message: 'token inválido o vencido' });
+        closeSocket(ws, 1008, auth.code);
         return;
       }
-      const roomId = String(message.room || 'atelier-phone').trim().slice(0, 64) || 'atelier-phone';
+
+      // La sala es de la instalación: dos noticieros nunca comparten sala y un
+      // host no puede meterse en la de otro.
+      const roomId = auth.installId;
       const room = rooms.get(roomId) || {
         host: null,
         phones: new Map(),
@@ -281,8 +567,8 @@ wss.on('connection', (ws, req) => {
       ws.atelierRoom = roomId;
       ws.atelierRole = 'host';
       clearTimeout(helloTimer);
-      send(ws, { v: PROTOCOL, type: 'registered', role, room: roomId });
-      log('info', `sala ${roomId}: host conectado`);
+      send(ws, { v: PROTOCOL, type: 'registered', role, room: roomId, dev: auth.dev === true });
+      log('info', `sala ${roomId}: host conectado${auth.dev ? ' (modo desarrollo)' : ''}`);
       return;
     }
 
@@ -294,7 +580,15 @@ wss.on('connection', (ws, req) => {
     // canal y reenvía el JSON íntegro al host, que valida el código. Así el
     // relay no conoce códigos, ni sesiones, ni el contenido del contrato.
     if (ws.atelierRole === 'phone' || (!ws.atelierRole && message.type !== 'frame')) {
-      const room = rooms.get('atelier-phone');
+      // La sala viene en el `hello`, escrita en el QR por la PC (campo `room`
+      // del token). El teléfono no conoce ningún secreto de host: la PC valida
+      // el código de un solo uso. Sin sala (modo desarrollo) se usa la pública.
+      const wanted = String(message.room || ws.atelierRoomHint || DEFAULT_ROOM)
+        .trim()
+        .slice(0, 64);
+      if (!ws.atelierRole && wanted) ws.atelierRoomHint = wanted;
+      const roomId = ws.atelierRoom || ws.atelierRoomHint || DEFAULT_ROOM;
+      const room = rooms.get(roomId);
       if (!room || !room.host) {
         send(ws, { v: PROTOCOL, type: 'error', message: 'la PC no está conectada' });
         closeSocket(ws, 1013, 'host ausente');
@@ -307,9 +601,9 @@ wss.on('connection', (ws, req) => {
           return;
         }
         room.seq += 1;
-        ws.atelierChannel = `atelier-phone#${room.seq}`;
+        ws.atelierChannel = `${roomId}#${room.seq}`;
         ws.atelierRole = 'phone';
-        ws.atelierRoom = 'atelier-phone';
+        ws.atelierRoom = roomId;
         room.phones.set(ws.atelierChannel, ws);
         // El canal queda en cola hasta que la PC confirme que lo abrió: si el
         // primer frame se manda antes, el host no tiene a quién entregarlo y se
@@ -318,7 +612,7 @@ wss.on('connection', (ws, req) => {
         room.pending.set(ws.atelierChannel, []);
         clearTimeout(helloTimer);
         send(room.host, { v: PROTOCOL, type: 'phone-joined', channel: ws.atelierChannel });
-        log('info', `sala atelier-phone: ${ws.atelierChannel} entró (${room.phones.size} teléfono/s)`);
+        log('info', `sala ${roomId}: ${ws.atelierChannel} entró (${room.phones.size} teléfono/s)`);
       }
       if (raw.length > MAX_FRAME_BYTES) {
         closeSocket(ws, 1009, 'frame demasiado grande');
@@ -410,9 +704,14 @@ wss.on('connection', (ws, req) => {
   });
 });
 
+loadTokens();
+
+server.on('relayHttp', handleHttp);
+
 server.listen(port, host, () => {
   const secure = tlsCert && tlsKey;
   log('info', `relay escuchando en ${secure ? 'wss' : 'ws'}://${host}:${port}/relay`);
+  log('info', `autenticación: token por instalación${secret ? ' + secreto de desarrollo' : ''}`);
 });
 
 for (const signal of ['SIGINT', 'SIGTERM']) {

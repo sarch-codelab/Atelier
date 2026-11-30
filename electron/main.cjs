@@ -820,9 +820,22 @@ function loadPhoneConfig() {
 function ensurePhoneService() {
   if (phoneService) return phoneService;
   if (!phoneServicePromise) {
-    phoneServicePromise = import('./phone/service.mjs')
-      .then(({ PhoneService }) => {
+    phoneServicePromise = Promise.all([import('./phone/service.mjs'), import('./phone/identity.mjs')])
+      .then(([{ PhoneService }, { PhoneIdentity }]) => {
+        // Identidad de esta instalación: se crea al primer arranque y vive en
+        // la carpeta de datos del usuario. Es lo que autentica la PC contra el
+        // relay, sin ningún secreto dentro del instalador.
+        const identity = new PhoneIdentity({
+          dataDir: app.getPath('userData'),
+          logger: (level, text) => phoneLog(level, text),
+        });
+        try {
+          identity.load();
+        } catch (err) {
+          phoneLog('warn', `Atelier Phone: no se pudo preparar la identidad (${String((err && err.message) || err)})`);
+        }
         phoneService = new PhoneService({
+          identity,
           loadConfig: loadPhoneConfig,
           saveConfig: savePhoneConfig,
           host: phoneHost,
@@ -864,11 +877,9 @@ ipcMain.handle('phone:config', async () => {
   delete safe.turnSecret;
   delete safe.tlsKey;
   delete safe.relaySecret;
-  // Secreto del túnel público (el que viene embebido en el paquete): tampoco
-  // sale del proceso principal.
-  delete safe.hostSecret;
-  // Solo se informa si hay secreto configurado, nunca su valor.
-  safe.relayConfigured = !!(config.relaySecret || config.hostSecret);
+  // Ya no hay secretos en la configuración del paquete: la PC se identifica
+  // con su clave local. Se informa solo si el relay está configurado.
+  safe.relayConfigured = !!config.relayUrl;
   return { config: safe, info: service.info() };
 });
 

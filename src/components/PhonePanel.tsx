@@ -116,6 +116,8 @@ export function PhonePanel() {
       appUrl: info.appUrl,
       turn: info.turn,
       relay: info.relay,
+      turnRelay: info.turnRelay,
+      routes: info.routes,
       warnings: info.warnings,
       links: info.links,
     });
@@ -254,6 +256,12 @@ export function PhonePanel() {
                 phone.relay.phones ? ` (${phone.relay.phones} conectado${phone.relay.phones === 1 ? '' : 's'})` : ''
               }.`
             : `Conectando con el servicio de relay${phone.relay.attempts ? ` (intento ${phone.relay.attempts})` : ''}… Los teléfonos de la LAN funcionan igual.`}
+        </p>
+      )}
+      {phone.routes?.lan && !phone.routes.lan.ok && phone.relay?.enabled && (
+        <p className="hint warn">
+          El respaldo por red local no está disponible: {phone.routes.lan.reason} La vinculación de los teléfonos del
+          estudio también pasa por el túnel.
         </p>
       )}
       {phone.warnings.map((warning) => (

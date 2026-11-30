@@ -137,7 +137,12 @@ export class PhoneSignalingServer {
      * WiFi) sin abrir puertos. La señalización viaja por ahí; el video sigue
      * siendo WebRTC (P2P o TURN). Sin esto, todo funciona solo en la LAN.
      */
-    this.relay = options.relay && options.relay.url && options.relay.secret ? options.relay : null;
+    // La autenticación del relay es por identidad de instalación (token), no
+    // por un secreto dentro del paquete. `secret` queda para desarrollo.
+    this.relay =
+      options.relay && options.relay.url && (options.relay.identity || options.relay.token || options.relay.secret)
+        ? options.relay
+        : null;
     this.bridge = null;
 
     this.httpServer = null;
@@ -904,9 +909,14 @@ export class PhoneSignalingServer {
     if (this.bridge || !this.relay) return this.bridgeStatus();
     this.bridge = createRelayBridge({
       url: this.relay.url,
-      secret: this.relay.secret,
+      token: this.relay.token || '',
+      identity: this.relay.identity || null,
+      secret: this.relay.secret || '',
       room: this.relay.room,
       logger: this.logger,
+      // El token de la instalación se persiste en la identidad; así el próximo
+      // arranque no pide otro y no depende de que el relay esté disponible.
+      onToken: (issued, expiresAt) => this.relay.identity?.setToken?.(issued, expiresAt),
       onRemoteOpen: (remote) => this.attachRemote(remote),
     });
     this.bridge.start();
@@ -929,6 +939,9 @@ export class PhoneSignalingServer {
    * incluye los límites por IP y el cierre por inactividad.
    */
   attachRemote(remote) {
+    // Cada conexión remota llega por un canal del relay. La PC ya validó que
+    // ese canal sea de su sala (el relay lo asigna por instalación), así que
+    // un teléfono de otro cliente nunca llega hasta acá.
     const conn = {
       ws: remote.ws,
       // Sin IP real: todos los remotos comparten la puerta del relay. El

@@ -127,6 +127,50 @@ export function phonePageHtml() {
     node.textContent = text || '';
     node.className = 'msg' + (kind ? ' ' + kind : '');
   }
+  /**
+   * Diagnóstico del navegador para esta página.
+   *
+   * Dos bloqueos reales, y el segundo es el que arruina el respaldo en iPhone:
+   *  1. desde una página HTTPS no se puede abrir un ws:// (contenido mixto);
+   *  2. el navegador solo da cámara en contexto seguro. En iOS, un http:// de
+   *     una IP de LAN no lo es: la API de cámara ni existe.
+   *
+   * Se avisa al usuario con un mensaje concreto en vez de dejarlo en
+   * «No vinculado» sin saber por qué.
+   */
+  function environmentIssue() {
+    var secure = window.isSecureContext === true;
+    var hasDevices = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+    if (!secure || !hasDevices) {
+      return {
+        code: 'insecure',
+        title: 'Este navegador no va a dar cámara acá',
+        text:
+          'Abrí ATELIER desde la app del teléfono (HTTPS). Por una dirección de red local el navegador bloquea la cámara, y en iPhone ni siquiera la ofrece.',
+      };
+    }
+    return null;
+  }
+
+  function mixedContentIssue(url) {
+    if (window.location.protocol !== 'https:') return null;
+    if (!/^ws:\/\//i.test(String(url || ''))) return null;
+    return {
+      code: 'mixed-content',
+      title: 'Señalización bloqueada',
+      text:
+        'Esta página es segura (HTTPS) y la PC pide una conexión sin cifrar (ws://). El navegador no la permite. Abrí la página del teléfono desde la PC por HTTPS, o usá el enlace de ATELIER.',
+    };
+  }
+
+  function showBlocked(issue) {
+    setState('bad', issue.title);
+    say('pairMsg', issue.text, 'err');
+    showPair();
+    var button = $('connectBtn');
+    if (button) button.disabled = true;
+  }
+
   function setState(kind, text) {
     $('stateDot').className = 'dot ' + kind;
     $('stateText').textContent = text;
@@ -161,6 +205,12 @@ export function phonePageHtml() {
     clearTimeout(state.retryTimer);
     state.closedByUser = false;
     var url = wsUrlWithSession();
+    // Antes de intentar: si el navegador va a bloquear, decirlo claro.
+    var blocked = environmentIssue() || mixedContentIssue(url);
+    if (blocked) {
+      showBlocked(blocked);
+      return;
+    }
     var ws;
     try { ws = new WebSocket(url); } catch (e) {
       setState('bad', 'No se pudo abrir la señalización');

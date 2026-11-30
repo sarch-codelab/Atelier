@@ -103,6 +103,16 @@ class RelaySocket {
  */
 export function createRelayBridge({
   url = '',
+  /**
+   * Token de instalación vigente. Es lo que autentica al host; no es un secreto
+   * maestro y no viaja en el instalador.
+   */
+  token = '',
+  /** Firma desafíos con la clave privada de esta instalación. */
+  identity = null,
+  /** Se llama cuando el relay emite un token nuevo (la PC lo guarda). */
+  onToken = () => {},
+  /** Solo desarrollo: secreto compartido. En producción va vacío. */
   secret = '',
   room = '',
   onRemoteOpen = () => {},
@@ -112,12 +122,15 @@ export function createRelayBridge({
   timers = globalThis,
 } = {}) {
   let socket = null;
+  let currentToken = token;
   let running = false;
   let attempt = 0;
   let retryTimer = null;
   let helloTimer = null;
   let lastError = '';
   let connectedAt = 0;
+  /** Sala asignada por el relay a esta instalación. */
+  let assignedRoom = room || '';
   /** canal → { remote, socket } de los teléfonos conectados por el relay. */
   const remotes = new Map();
 
@@ -133,6 +146,7 @@ export function createRelayBridge({
     attempts: attempt,
     connectedAt,
     phones: remotes.size,
+    room: assignedRoom,
     lastError,
   });
 
@@ -260,17 +274,24 @@ export function createRelayBridge({
    */
   async function connect() {
     if (!running || socket) return snapshot();
-    if (!url || !secret) {
+    if (!url) {
       lastError = 'falta configuración del relay';
-      logger('warn', 'Atelier Phone: relay sin URL o sin secreto; se usa solo la LAN');
+      logger('warn', 'Atelier Phone: relay sin URL; se usa solo la LAN');
+      return snapshot();
+    }
+    if (!currentToken && !secret && !identity) {
+      lastError = 'sin identidad de instalación';
+      logger('warn', 'Atelier Phone: no hay identidad ni token; se usa solo la LAN');
       return snapshot();
     }
     let ws;
     try {
       // El secreto va en la cabecera, no en el query: no queda en logs de proxies.
+      // Autenticación: token de la instalación o, en desarrollo, el secreto.
+      const authValue = currentToken || secret;
       ws = new WebSocket(url, {
         headers: {
-          authorization: `Bearer ${secret}`,
+          ...(authValue ? { authorization: `Bearer ${authValue}` } : {}),
           'x-atelier-relay': String(RELAY_PROTOCOL),
         },
         maxPayload: MAX_FRAME_BYTES,
@@ -294,7 +315,30 @@ export function createRelayBridge({
 
     ws.on('open', () => {
       try {
-        ws.send(JSON.stringify({ v: RELAY_PROTOCOL, type: 'register', role: 'host', room: room || undefined }));
+        if (currentToken || secret) {
+          // Token vigente (o modo desarrollo): registro directo.
+          ws.send(
+            JSON.stringify({
+              v: RELAY_PROTOCOL,
+              type: 'register',
+              role: 'host',
+              room: room || undefined,
+            }),
+          );
+          return;
+        }
+        if (identity) {
+          // Sin token usable: se pide un desafío. Cuando llegue, se firma.
+          ws.send(JSON.stringify({ v: RELAY_PROTOCOL, type: 'register', role: 'challenge' }));
+          return;
+        }
+        lastError = 'no hay identidad ni token para el relay';
+        logger('warn', 'Atelier Phone: falta identidad de instalación para el relay');
+        try {
+          ws.close();
+        } catch {
+          /* ya cerrado */
+        }
       } catch {
         /* el cierre lo maneja */
       }
@@ -309,11 +353,53 @@ export function createRelayBridge({
         return;
       }
       if (!message || typeof message !== 'object') return;
-      // Los frames del teléfono ya vienen dentro de `frame`; los mensajes de
-      // control del relay llevan `v`. No se mezclan.
-      if (message.type !== 'frame' && message.v !== RELAY_PROTOCOL) return;
+      // Los frames del teléfono vienen dentro de `frame`; los mensajes de
+      // control del relay llevan `v`. (`challenge` puede llegar con o sin `v`.)
+      if (message.type !== 'frame' && message.type !== 'challenge' && message.v !== RELAY_PROTOCOL) return;
+
+      if (message.type === 'challenge') {
+        // El relay pide prueba de posesión de la clave; se firma y se registra.
+        if (!identity) return;
+        try {
+          const proof = identity.signChallenge(message.nonce);
+          ws.send(
+            JSON.stringify({
+              v: RELAY_PROTOCOL,
+              type: 'register',
+              role: 'host',
+              installKey: proof.installKey,
+              challenge: message.nonce,
+              signature: proof.signature,
+              room: room || undefined,
+            }),
+          );
+        } catch (error) {
+          lastError = `no se pudo firmar el desafío: ${error?.message || error}`;
+          logger('warn', `Atelier Phone: ${lastError}`);
+          try {
+            ws.close();
+          } catch {
+            /* ya cerrado */
+          }
+        }
+        return;
+      }
+
+      if (message.type === 'token') {
+        // Token de esta instalación: se guarda para los próximos arranques.
+        if (typeof message.token === 'string' && message.token) {
+          currentToken = message.token;
+          try {
+            onToken(currentToken, Number(message.expiresAt) || 0);
+          } catch {
+            /* el almacenamiento avisa por su lado */
+          }
+        }
+        return;
+      }
 
       if (message.type === 'registered') {
+        if (typeof message.room === 'string' && message.room) assignedRoom = message.room;
         // Confirmación del relay: ya hay ruta para los teléfonos.
         clearTimeoutFn(helloTimer);
         helloTimer = null;
@@ -338,6 +424,9 @@ export function createRelayBridge({
 
       if (message.type === 'error') {
         lastError = message.message || 'error del relay';
+        // Token vencido o inválido: se descarta y en el próximo intento se pide
+        // identidad nueva sin que el usuario haga nada.
+        if (message.code === 'expired' || message.code === 'bad-token') currentToken = '';
         logger('warn', `Atelier Phone: el relay reporta ${lastError}`);
         return;
       }

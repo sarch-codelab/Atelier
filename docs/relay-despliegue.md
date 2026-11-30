@@ -20,7 +20,38 @@ Tres piezas, y solo una se despliega:
 | --- | --- | --- |
 | Puente saliente | Dentro del `.exe` | Nadie: arranca con Atelier Phone |
 | Relay + TURN | Un servidor (ver abajo) | El que compila el instalador, una vez |
-| Valor del relay | `embedded.config.json` dentro del `.exe` | Nadie: viaja en el paquete |
+| URL del relay | `embedded.config.json` dentro del `.exe` | Nadie: viaja en el paquete |
+| Clave de la instalación | Se genera en la PC al primer arranque | Nadie |
+| Secreto de TURN | Solo en el servidor | Nadie más lo ve |
+
+## Qué lleva y qué NO lleva el instalador
+
+El `.exe` es público: cualquiera puede extraer su contenido. Por eso **no lleva
+ningún secreto**:
+
+| Dentro del `.exe` | Fuera del `.exe` |
+| --- | --- |
+| URL del relay | Clave privada de la instalación (se genera en la PC) |
+| URL de la app del teléfono | Token del relay (emitido por instalación) |
+| STUN público | Secreto de TURN (solo en el servidor) |
+| | Usuario y contraseña temporales de TURN |
+
+**Cómo se autentica cada PC sin secretos compartidos:** al primer arranque crea
+un par de claves Ed25519 y lo guarda en su carpeta de datos. Para entrar al
+relay pide un desafío, lo firma, y el relay le da un token atado a esa clave y
+una **sala propia** (`inst-<hash>`). Consecuencias:
+
+- extraer el `.exe` no da acceso al relay de nadie;
+- robar un token no permite renovarlo (el relay exige la clave privada);
+- dos noticieros **nunca** comparten sala, aunque estén al aire a la vez;
+- si el token vence o se pierde, la PC pide otro sola: el operador no hace nada.
+
+**TURN:** el secreto de coturn se queda en el servidor. La PC pide credenciales
+temporales (una hora) al relay en `/turn` y se las reparte al teléfono. Del
+instalador no se puede sacar TURN gratis.
+
+El generador del paquete **se niega** a empaquetar un secreto de relay o de
+TURN, aunque se lo pidan por entorno o por línea de comandos.
 
 El operador final instala el `.exe`, abre **Atelier Phone**, escanea el QR y el
 teléfono entra. No hay campos que llenar, ni puertos que abrir, ni cuentas.
@@ -89,43 +120,87 @@ idempotente. Lo de abajo es el detalle paso a paso, por si algo falla.
 En la máquina que compila, una sola vez:
 
 ```bash
-PHONE_RELAY_SECRET='<el mismo del servidor>' \
 node scripts/embed-phone-config.mjs \
   --relay wss://relay.atelier.tv/relay \
-  --turn turn:relay.atelier.tv:3478 \
-  --turn turns:relay.atelier.tv:5349 \
-  --turn-secret '<el mismo TURN_SECRET>' \
   --app https://atelier-graphics.vercel.app/
 
 npm run pack
 ```
 
-El resultado es `release/ATELIER-<versión>-portable.exe`. Ese archivo ya trae
-todo: quien lo copie y lo ejecute vincula teléfonos desde cualquier red.
+Sin secretos: cada instalación se identifica sola y el TURN se pide al relay.
+El resultado es `release/ATELIER-<versión>-portable.exe`. Quien lo copie y lo
+ejecute vincula teléfonos desde cualquier red.
 
-`--check` valida sin escribir, y el script se niega a generar un paquete al que
-le falte el relay, el secreto o el TURN. Es a propósito: un paquete a medias se
-descubre en el peor momento, en exteriores.
+`--check` valida sin escribir. El script se niega a generar un paquete al que le
+falte el relay, y también si alguien intenta meterle un secreto compartido: un
+paquete a medias se descubre en el peor momento, en exteriores.
 
 ## Qué ve el operador
 
 - En **Atelier Phone**, el QR y el código son los mismos de siempre.
 - La lista de teléfonos marca los que vinieron por relay.
-- Mientras el túnel conecta, o si el servidor se cae, el QR **vuelve solo a la
-  red local** y el panel avisa: «El servicio de relay no responde». Así el
-  noticiero nunca queda sin poder vincular, y el operador sabe por qué no
-  entran los teléfonos de afuera.
-- El túnel reintenta solo (1 s, 2 s, 4 s… hasta 30 s) y al volver el QR regresa
-  al relay sin que nadie toque nada.
+- Un indicador dice si el túnel está listo o reconectando.
+- Si el servidor se cae, el panel avisa: «El servicio de relay no responde» y
+  el túnel reintenta solo (1 s, 2 s, 4 s… hasta 30 s). La app sigue abierta.
+
+## El respaldo por red local: lo que realmente pasa
+
+Antes se decía que, sin relay, los teléfonos de la LAN «siguen funcionando
+igual». **No es cierto, y ahora la app lo dice en vez de prometerlo.** Hay dos
+bloqueos de navegador, y ninguno se puede sortear desde el código:
+
+1. **Contenido mixto.** La app del teléfono será HTTPS y un `ws://` local queda
+   bloqueado. Sin aviso, sin opción de aceptar.
+2. **Cámara en origen inseguro.** Si la página del teléfono se sirve desde la PC
+   por `http://<ip>`, el navegador no da cámara. En iPhone ni siquiera existe
+   `navigator.mediaDevices`. No hay respaldo usable por esa vía.
+
+Por eso el panel muestra: «El respaldo por red local no está disponible» con el
+motivo concreto. En la práctica **el relay no es opcional**: es el camino. Lo
+que sí queda como respaldo real es que la app no se cierra y el túnel se
+recupera solo.
+
+El único LAN que funcionaría es con un certificado TLS válido para la IP de la
+PC (no autofirmado) y sirviendo la página desde la propia PC. Está soportado en
+el código y diagnosticado, pero no es el camino recomendado.
 
 ## Operación diaria
 
 | Síntoma | Causa probable | Qué hacer |
 | --- | --- | --- |
-| El QR vincula solo en la LAN | El `.exe` se compiló sin `embedded.config.json` | Recompilar con los pasos de arriba |
+| El QR apunta a la LAN y no vincula | El `.exe` se compiló sin `embedded.config.json` | Recompilar con los pasos de arriba |
+| «Token inválido» en los registros | El relay se reinició sin `PHONE_RELAY_STATE` persistente | Montar el volumen `relay-state` (ver compose) |
 | «La PC no está conectada» en el teléfono | La PC está cerrada o sin internet | Abrir Atelier Phone; revisar `relay.connected` en la app |
 | Vincula pero no hay video | TURN caído o puertos UDP cerrados | `docker compose logs turn`; abrir 49160–49200/UDP |
 | Video con cortes en 4G | Ancho de banda del TURN saturado | Ampliar el rango de puertos / subir el VPS |
+
+## Qué está probado y qué no
+
+Honestidad sobre el estado, porque aquí es fácil darse por listo antes de tiempo:
+
+**Probado con pruebas automatizadas (128):**
+
+- la PC se registra con su clave y recibe token y sala propia;
+- dos instalaciones no comparten sala ni se ven entre sí;
+- un token inventado, un desafío reusado o una firma con otra clave: rechazados;
+- un teléfono entra por el relay y se vincula (welcome) desde «otra red»;
+- varios teléfonos a la vez, y la caída de uno sin afectar al resto;
+- el relay caído no tumba la app y el túnel se recupera;
+- el generador se niega a empaquetar secretos;
+- las credenciales TURN se emiten solo con token válido (401 sin él);
+- el respaldo LAN se reporta como no disponible, con motivo.
+
+**NO probado todavía (requiere hardware real):**
+
+- un teléfono físico en 4G contra un relay y un TURN desplegados;
+- la calidad del video por TURN con la red de un canal;
+- Safari en un iPhone real (solo se modelaron sus restricciones);
+- el `.exe` compilado con `electron-builder` y firmado;
+- rotación del token a los 7 días en una instalación en uso.
+
+**No declarar «listo para 4G» hasta hacer la prueba física** con el relay y el
+TURN desplegados. Lo que está verificado es el diseño y el protocolo, no la red
+real.
 
 ## Límites y seguridad
 

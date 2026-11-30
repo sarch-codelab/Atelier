@@ -132,61 +132,43 @@ test('el relay público exige cifrado; ws:// solo en loopback', () => {
 test('el generador de paquete rechaza una configuración incompleta', () => {
   const result = spawnSync(process.execPath, ['scripts/embed-phone-config.mjs', '--check'], {
     cwd: new URL('..', import.meta.url).pathname,
-    env: { ...process.env, PHONE_RELAY_SECRET: '' },
+    env: { ...process.env, PHONE_RELAY_SECRET: '', ATELIER_PHONE_TURN_SECRET: '' },
     encoding: 'utf8',
   });
-  assert.notEqual(result.status, 0, 'debe fallar sin relay ni secretos');
+  assert.notEqual(result.status, 0, 'debe fallar sin relay');
   assert.match(result.stderr, /--relay/);
-  assert.match(result.stderr, /PHONE_RELAY_SECRET/);
+  // Ya no se pide ningún secreto: el paquete no los lleva.
+  assert.doesNotMatch(result.stderr, /PHONE_RELAY_SECRET/);
 });
 
-test('el TURN embebido genera credenciales temporales (sin ellas el teléfono no sale del NAT móvil)', async () => {
-  const { PhoneService } = await import('../electron/phone/service.mjs');
-  // Se arma un paquete con TURN real y se arranca el servicio como lo haría el .exe.
-  // Dentro del repo para que `ws` se resuelva igual que en el paquete real.
-  const dir = await fs.mkdtemp(path.join(process.cwd(), '.atelier-turn-'));
-  const moduleDir = path.join(dir, 'phone');
-  try {
-    await fs.mkdir(moduleDir);
-    for (const name of ['embedded.mjs', 'signaling.mjs', 'service.mjs', 'server.mjs', 'relay-bridge.mjs', 'page.mjs']) {
-      await fs.copyFile(fileURLToPath(new URL(`../electron/phone/${name}`, import.meta.url)), path.join(moduleDir, name));
-    }
-    await fs.writeFile(
-      path.join(moduleDir, 'embedded.config.json'),
-      JSON.stringify({
-        relayUrl: 'wss://relay.atelier.tv/relay',
-        relaySecret: 'secreto-de-host-de-prueba-con-largo-suficiente',
-        iceServers: [
-          { urls: 'stun:stun.l.google.com:19302' },
-          { urls: 'turn:relay.atelier.tv:3478' },
-          { urls: 'turns:relay.atelier.tv:5349' },
-        ],
-        turnUrls: ['turn:relay.atelier.tv:3478', 'turns:relay.atelier.tv:5349'],
-        turnSecret: 'secreto-compartido-de-coturn-para-pruebas',
-        turnUsername: 'atelier',
-        turnTtlSeconds: 3600,
-      }),
-    );
-    const { PhoneService: PackService } = await import(path.join(moduleDir, 'service.mjs'));
-    const service = new PackService({ loadConfig: () => null, saveConfig: () => {}, log: () => {} });
-    try {
-      const ice = service.effectiveIceServers();
-      const turns = ice.filter((entry) => /^turns?:/i.test(String(entry.urls)));
-      assert.equal(turns.length, 2, 'deben quedar solo las entradas TURN con credencial');
-      for (const turn of turns) {
-        assert.ok(turn.username, 'coturn exige usuario temporal');
-        assert.ok(turn.credential, 'coturn exige credencial temporal');
-      }
-      // El STUN sigue presente.
-      assert.ok(ice.some((entry) => /^stuns?:/i.test(String(entry.urls))));
-      assert.equal(service.info().turn, true);
-      // Y el QR apunta al relay del paquete.
-      assert.equal(service.info().signalUrl, '');
-      assert.equal(service.config().relayUrl, 'wss://relay.atelier.tv/relay');
-    } finally {
-      await service.stop();
-    }
-  } finally {
-    await fs.rm(dir, { recursive: true, force: true });
-  }
+test('el generador acepta un paquete sin secretos', () => {
+  const result = spawnSync(
+    process.execPath,
+    ['scripts/embed-phone-config.mjs', '--check', '--relay', 'wss://relay.atelier.tv/relay'],
+    {
+      cwd: new URL('..', import.meta.url).pathname,
+      env: { ...process.env, PHONE_RELAY_SECRET: '', ATELIER_PHONE_TURN_SECRET: '' },
+      encoding: 'utf8',
+    },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  // Los campos existen para compatibilidad, pero vacíos: nada que extraer.
+  assert.doesNotMatch(result.stdout, /relaySecret/, 'el paquete no debe llevar secreto de relay');
+  assert.match(result.stdout, /"turnSecret": ""/);
+  assert.match(result.stdout, /"turnUrls": \[\]/);
+});
+
+test('el instalador no lleva el secreto de TURN', async () => {
+  // El TURN se pide al relay en tiempo de ejecución. Un secreto maestro de
+  // coturn dentro del .exe daría TURN gratis a cualquiera que lo extraiga.
+  const config = loadEmbeddedPhoneConfig({ readFile: () => ({}), env: {} });
+  assert.equal(config.turnSecret, '');
+  assert.deepEqual(config.turnUrls, []);
+  // Y si alguien compila un paquete viejo con el secreto, el servicio no lo usa
+  // como credencial fija: solo los que vengan del relay.
+  const conSecreto = loadEmbeddedPhoneConfig({
+    readFile: () => ({ ...EMBEDDED, turnSecret: 'secreto-heredado' }),
+    env: {},
+  });
+  assert.equal(conSecreto.turnSecret, 'secreto-heredado', 'se lee, pero el servicio prioriza el relay');
 });

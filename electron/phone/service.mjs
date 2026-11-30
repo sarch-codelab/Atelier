@@ -17,14 +17,17 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 
 import { PhoneSignalingServer } from './server.mjs';
+import { createTurnFetcher } from './turn-fetch.mjs';
 import {
   PROTOCOL_VERSION,
   buildPairingUrl,
   defaultPhoneConfig,
   encodePairingToken,
   formatCode,
+  describePairingRoute,
   hasMixedContentRisk,
   hasTurnServer,
+  isLanAddress,
   normalizeAppUrl,
   normalizePublicSignalUrl,
   resolvePhoneConfig,
@@ -84,6 +87,13 @@ export class PhoneService {
    * @param {object} [options.config] configuración inicial (para pruebas)
    */
   constructor(options = {}) {
+    /**
+     * Identidad de la instalación. La crea el proceso principal y se la pasa
+     * al servicio; sin ella el relay no puede autenticar la PC.
+     */
+    this.identity = options.identity || null;
+    /** Credenciales TURN temporales pedidas al relay (sin secretos locales). */
+    this.turnFetcher = null;
     this.loadConfig = options.loadConfig || (() => null);
     this.saveConfig = options.saveConfig || (() => {});
     this.host = options.host || null;
@@ -121,6 +131,18 @@ export class PhoneService {
     return next;
   }
 
+  /** Crea (o reutiliza) el pedidor de credenciales TURN del relay actual. */
+  ensureTurnFetcher(config) {
+    if (!config.relayUrl || !this.identity) return null;
+    if (this.turnFetcher) return this.turnFetcher;
+    this.turnFetcher = createTurnFetcher({
+      relayUrl: config.relayUrl,
+      token: this.identity.token?.() || '',
+      logger: this.log,
+    });
+    return this.turnFetcher;
+  }
+
   effectiveIceServers() {
     const config = this.config();
     const provider = createTurnCredentialProvider({
@@ -129,7 +151,9 @@ export class PhoneService {
       ttlSeconds: config.turnTtlSeconds,
       username: config.turnUsername,
     });
-    const dynamic = provider ? sanitizeIceServers(provider()) : [];
+    const dynamic = provider
+      ? sanitizeIceServers(provider())
+      : sanitizeIceServers((this.turnCache || []).map((entry) => ({ ...entry })));
     // Un TURN sin credencial temporal no sirve: coturn lo rechaza. Se descarta
     // la entrada base para no dejarle al navegador una variante que falla.
     const base = config.iceServers.filter((server) => {
@@ -161,10 +185,17 @@ export class PhoneService {
       relaySecret: config.relaySecret,
       // Túnel saliente: lo que permite que un teléfono en 4G vincule sin abrir
       // puertos. Viene configurado de fábrica dentro del paquete.
-      relay:
-        config.relayUrl && config.hostSecret
-          ? { url: config.relayUrl, secret: config.hostSecret, room: config.relayRoom }
-          : null,
+      // Sin secreto en el paquete: la PC se identifica con su propia clave.
+      relay: config.relayUrl
+        ? {
+            url: config.relayUrl,
+            identity: this.identity,
+            token: this.identity?.token?.() || '',
+            room: config.relayRoom,
+            secret: config.relayLegacySecret || '',
+            onToken: (token, expiresAt) => this.identity?.setToken?.(token, expiresAt),
+          }
+        : null,
     };
   }
 
@@ -216,8 +247,28 @@ export class PhoneService {
     return this.stop().then(() => this.start());
   }
 
+  /**
+   * Pide credenciales TURN al relay y las guarda para repartirlas. Sin relay,
+   * o si falla, se sigue con STUN: el canal de video queda en manos del NAT.
+   */
+  async refreshTurn() {
+    const fetcher = this.ensureTurnFetcher(this.config());
+    if (!fetcher) return null;
+    const turn = await fetcher.get();
+    this.turnCache = turn
+      ? turn.urls.map((urls) => ({ urls, username: turn.username, credential: turn.credential }))
+      : [];
+    return turn;
+  }
+
   startTicker() {
     this.stopTicker();
+    // Primera carga sin bloquear el arranque.
+    void this.refreshTurn();
+    this.turnTimer = setInterval(() => {
+      if (this.turnFetcher && !this.turnFetcher.cached()) void this.refreshTurn();
+    }, 5 * 60_000);
+    this.turnTimer.unref?.();
     this.tick = setInterval(() => {
       const server = this.server;
       if (!server) return;
@@ -229,7 +280,9 @@ export class PhoneService {
 
   stopTicker() {
     if (this.tick) clearInterval(this.tick);
+    if (this.turnTimer) clearInterval(this.turnTimer);
     this.tick = null;
+    this.turnTimer = null;
   }
 
   /* ---------------------------------------------------------------- */
@@ -254,7 +307,7 @@ export class PhoneService {
     const config = this.config();
     const server = this.server;
     if (!server) return '';
-    if (config.relayUrl && config.hostSecret) {
+    if (config.relayUrl && (this.identity || config.relayLegacySecret)) {
       // Con el relay caído, el QR al túnel no vincula a nadie (ni en la LAN).
       // Se cae a la señalización local mientras el puente reintenta.
       const bridge = server.bridgeStatus();
@@ -275,6 +328,31 @@ export class PhoneService {
     return `${wsProtocol}://${lanAddresses()[0]}:${server.port}/signal`;
   }
 
+  /**
+   * Diagnóstico honesto de los caminos disponibles.
+   *
+   * El respaldo por LAN solo funciona si la página del teléfono se sirve por
+   * HTTPS y la PC tiene un certificado válido: en la práctica, casi nunca. Por
+   * eso se informa en vez de ofrecerlo como si anduviera.
+   */
+  routes() {
+    const config = this.config();
+    const server = this.server;
+    if (!server) return { relay: null, lan: null };
+    const appUrl = normalizeAppUrl(config.appUrl);
+    const signalUrl = this.signalUrlForPhone();
+    const lanUrl = this.localUrls()[0] || '';
+    return {
+      relay: config.relayUrl
+        ? describePairingRoute({ appUrl, signalUrl: config.relayUrl, kind: 'relay' })
+        : null,
+      lan: lanUrl
+        ? describePairingRoute({ appUrl, signalUrl: lanUrl.replace(/^http/, 'ws').replace(/\/phone$/, '/signal'), kind: 'lan' })
+        : describePairingRoute({ appUrl, signalUrl: signalUrl, kind: 'lan' }),
+      lanUrl,
+    };
+  }
+
   /** Genera un código nuevo y el QR correspondiente. */
   createPairing({ label = '' } = {}) {
     const server = this.server;
@@ -290,7 +368,7 @@ export class PhoneService {
         'La app del teléfono está en HTTPS y la señalización es ws:// local: el navegador la bloqueará. Configurá un servicio de señalización con WSS (relé) o abrí la página /phone desde la PC por HTTPS.',
       );
     }
-    if (config.relayUrl && config.hostSecret) {
+    if (config.relayUrl && (this.identity || config.relayLegacySecret)) {
       const bridge = server.bridgeStatus();
       if (bridge.connected === false && bridge.attempts > 0) {
         warnings.push(
@@ -298,7 +376,7 @@ export class PhoneService {
         );
       }
     }
-    if (!config.publicSignalUrl && !(config.relayUrl && config.hostSecret)) {
+    if (!config.publicSignalUrl && !(config.relayUrl && (this.identity || config.relayLegacySecret))) {
       warnings.push(
         'La señalización es local (LAN). Para reporteros fuera del estudio configurá un servicio público WSS y, si hace falta, TURN.',
       );
@@ -310,7 +388,12 @@ export class PhoneService {
       warnings.push('No hay TURN configurado: con NAT simétrico o redes móviles restrictivas el video puede no llegar.');
     }
 
-    const token = encodePairingToken({ ws: wsUrl, code: pairing.code, label: pairing.label });
+    const token = encodePairingToken({
+      ws: wsUrl,
+      code: pairing.code,
+      label: pairing.label,
+      room: server.bridgeStatus().room || '',
+    });
     const appLink = buildPairingUrl(appUrl, token);
     const localPage = this.localUrls()[0] || '';
     const localLink = localPage
@@ -462,7 +545,9 @@ export class PhoneService {
     const ws = this.signalUrlForPhone();
     const appUrl = normalizeAppUrl(config.appUrl);
     if (hasMixedContentRisk(appUrl, ws)) {
-      list.push('Contenido mixto: app HTTPS con señalización ws:// local. Usá WSS o la página /phone local.');
+      list.push(
+        'Contenido mixto: la app del teléfono es HTTPS y la señalización sería ws:// local, que el navegador bloquea. Ese respaldo no funciona hoy; el camino válido es el relay.',
+      );
     }
     if (!hasTurnServer(this.effectiveIceServers())) {
       list.push('Sin TURN: puede fallar desde redes móviles o NAT simétrico.');
@@ -508,6 +593,12 @@ export class PhoneService {
       // Estado del túnel público: lo que la interfaz muestra como «fuera de la
       // LAN listo». Nunca incluye el secreto del host.
       relay: server ? server.bridgeStatus() : { enabled: false },
+      turnRelay: this.turnFetcher ? this.turnFetcher.status() : { configured: false, ready: false },
+      /**
+       * Qué caminos de vinculación existen de verdad. La interfaz usa esto para
+       * no ofrecer un respaldo que el navegador va a bloquear.
+       */
+      routes: this.routes(),
       warnings: this.warnings(),
     };
   }

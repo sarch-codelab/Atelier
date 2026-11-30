@@ -11,21 +11,27 @@
 
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
 import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import { after, before, test } from 'node:test';
 
 import { WebSocket } from 'ws';
 
+import { PhoneIdentity } from '../electron/phone/identity.mjs';
 import { PhoneService } from '../electron/phone/service.mjs';
 import { parsePairingToken } from '../electron/phone/signaling.mjs';
 
-const SECRET = 'secreto-de-host-embebido-en-el-paquete-123456';
+// Ya no hay secreto en el paquete: cada instalación se identifica con su clave.
+const SECRET = '';
 const ORIGIN = 'https://atelier-graphics.vercel.app';
 const RELAY_SCRIPT = new URL('../scripts/relay-server.mjs', import.meta.url).pathname;
 
 let relay;
 let relayPort;
 let service;
+let identity;
 
 const freePort = () =>
   new Promise((resolve, reject) => {
@@ -40,7 +46,7 @@ const freePort = () =>
 async function startRelay() {
   const port = await freePort();
   const child = spawn(process.execPath, [RELAY_SCRIPT, '--port', String(port), '--host', '127.0.0.1', '--origin', ORIGIN], {
-    env: { ...process.env, PHONE_RELAY_SECRET: SECRET },
+    env: { ...process.env, PHONE_RELAY_SECRET: '' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stderr = '';
@@ -71,11 +77,13 @@ async function startRelay() {
 before(async () => {
   relay = await startRelay();
   relayPort = relay.port;
-  // Igual que el .exe: la configuración de fábrica ya trae el relay.
+  // Igual que el .exe: la configuración de fábrica ya trae el relay y la
+  // instalación tiene su identidad local.
   process.env.ATELIER_PHONE_RELAY_URL = `ws://127.0.0.1:${relayPort}/relay`;
-  process.env.ATELIER_PHONE_RELAY_SECRET = SECRET;
+  identity = new PhoneIdentity({ dataDir: await fs.mkdtemp(path.join(os.tmpdir(), 'atelier-e2e-')) });
   service = new PhoneService({
-    config: { enabled: false, relayUrl: '', hostSecret: '', relayRoom: 'atelier-phone' },
+    identity,
+    config: { enabled: false, relayUrl: '', relayRoom: 'atelier-phone' },
     loadConfig: () => null,
     saveConfig: () => {},
     log: () => {},
@@ -88,7 +96,6 @@ after(async () => {
   await service?.stop();
   relay?.child.kill('SIGTERM');
   delete process.env.ATELIER_PHONE_RELAY_URL;
-  delete process.env.ATELIER_PHONE_RELAY_SECRET;
 });
 
 const waitFor = async (predicate, timeoutMs = 5000) => {
@@ -115,9 +122,12 @@ test('el QR del operador apunta al relay, no a la LAN', async () => {
   assert.equal(parsed.ok, true, parsed.error);
   assert.equal(parsed.payload.ws, `ws://127.0.0.1:${relayPort}/relay`);
   assert.equal(parsed.payload.code, pairing.code);
-  // El secreto del host no se filtra al QR ni al enlace.
-  assert.ok(!pairing.qrTarget.includes(SECRET));
-  assert.ok(!JSON.stringify(pairing).includes(SECRET));
+  // Ni el token de la instalación ni su clave privada salen en el QR.
+  const installToken = identity.token();
+  assert.ok(installToken, 'la instalación debe tener token tras conectar');
+  assert.ok(!pairing.qrTarget.includes(installToken), 'el token no debe viajar al teléfono');
+  assert.ok(!JSON.stringify(pairing).includes(installToken));
+  assert.ok(!JSON.stringify(pairing).includes(identity.load().privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64')));
 
   service.cancelPairing(pairing.code);
 });
@@ -128,6 +138,8 @@ test('un teléfono en otra red se vincula leyendo el QR', async () => {
   const token = decodeURIComponent(pairing.qrTarget.split('#pt=')[1]);
   const { payload } = parsePairingToken(token);
   assert.ok(payload, 'el QR debe contener un token válido');
+  // El QR lleva la sala de esta instalación (no una fija compartida).
+  assert.match(payload.room, /^inst-/);
 
   // El teléfono solo conoce lo que hay en el QR: URL y código.
   const phone = new WebSocket(payload.ws, { origin: ORIGIN });
@@ -142,6 +154,7 @@ test('un teléfono en otra red se vincula leyendo el QR', async () => {
       v: 1,
       type: 'hello',
       code: payload.code,
+      room: payload.room,
       device: { name: 'iPhone del reportero', app: 'atelier-phone/1.0' },
     }),
   );
@@ -166,19 +179,22 @@ test('el estado muestra el relay conectado y cuenta los teléfonos', async () =>
   assert.equal(info.relay.connected, true);
   assert.equal(typeof info.relay.phones, 'number');
   // Nunca se expone el secreto del host en el estado que ve la interfaz.
-  assert.ok(!JSON.stringify(info).includes(SECRET));
+  // Y no expone el token de la instalación.
+  const token = identity.token();
+  assert.ok(token);
+  assert.ok(!JSON.stringify(info).includes(token));
 });
 
 test('sin relay, el servicio sigue generando QR de LAN', async () => {
   // Una compilación sin relay debe seguir funcionando como antes.
   const lanOnly = new PhoneService({
-    config: { enabled: false, relayUrl: '', hostSecret: '', relayRoom: 'atelier-phone' },
+    identity: new PhoneIdentity({ dataDir: await fs.mkdtemp(path.join(os.tmpdir(), 'atelier-lan-')) }),
+    config: { enabled: false, relayUrl: '', relayRoom: 'atelier-phone' },
     loadConfig: () => ({
       phone: {
         version: 1,
         enabled: false,
         relayUrl: '',
-        hostSecret: '',
         appUrl: ORIGIN,
         iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
       },
@@ -188,7 +204,6 @@ test('sin relay, el servicio sigue generando QR de LAN', async () => {
   });
   // El entorno de esta prueba define el relay: se quita para simularlo.
   delete process.env.ATELIER_PHONE_RELAY_URL;
-  delete process.env.ATELIER_PHONE_RELAY_SECRET;
   try {
     const started = await lanOnly.start();
     assert.equal(started.ok, true);
@@ -199,17 +214,16 @@ test('sin relay, el servicio sigue generando QR de LAN', async () => {
   } finally {
     await lanOnly.stop();
     process.env.ATELIER_PHONE_RELAY_URL = `ws://127.0.0.1:${relayPort}/relay`;
-    process.env.ATELIER_PHONE_RELAY_SECRET = SECRET;
   }
 });
 
 test('si el relay no responde, el QR vuelve a la LAN y avisa', async () => {
   // Un paquete con un relay que no existe (servidor caído o DNS malo).
   const caido = new PhoneService({
+    identity: new PhoneIdentity({ dataDir: await fs.mkdtemp(path.join(os.tmpdir(), 'atelier-caido-')) }),
     config: {
       enabled: false,
       relayUrl: 'wss://relay-que-no-existe.invalid/relay',
-      hostSecret: 'secreto-de-prueba-con-largo-suficiente',
       relayRoom: 'atelier-phone',
     },
     loadConfig: () => null,

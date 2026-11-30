@@ -652,13 +652,18 @@ export function publicLink(link, at = Date.now()) {
  *   `<appUrl>/#pt=<base64url(JSON)>`
  * El JSON es `{v, ws, code, label}`. `ws` es la URL exacta del WebSocket.
  */
-export function encodePairingToken({ ws, code, label = '', version = PROTOCOL_VERSION }) {
+export function encodePairingToken({ ws, code, label = '', room = '', version = PROTOCOL_VERSION }) {
   const payload = {
     v: version,
     ws: String(ws || ''),
     code: normalizeCode(code),
     label: clampString(label, 60),
   };
+  // En el relay cada instalación tiene su sala. Va en el QR (que es secreto de
+  // facto: solo lo ve quien lo escanea) para que el teléfono sepa a dónde
+  // entrar sin adivinar nada.
+  const cleanRoom = clampString(room, 64);
+  if (cleanRoom) payload.room = cleanRoom;
   return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
 }
 
@@ -684,7 +689,16 @@ export function parsePairingToken(token) {
   if (!/^wss?:\/\/[^\s]+$/i.test(ws)) return { ok: false, error: 'URL de señalización inválida' };
   const code = normalizeCode(payload.code);
   if (code.length !== CODE_LENGTH) return { ok: false, error: 'Código inválido' };
-  return { ok: true, payload: { v: PROTOCOL_VERSION, ws, code, label: clampString(payload.label, 60) } };
+  return {
+    ok: true,
+    payload: {
+      v: PROTOCOL_VERSION,
+      ws,
+      code,
+      label: clampString(payload.label, 60),
+      room: clampString(payload.room, 64),
+    },
+  };
 }
 
 export function buildPairingUrl(appUrl, token) {
@@ -760,6 +774,118 @@ export function normalizeAppUrl(input) {
 /** ¿La app HTTPS va a bloquear este WebSocket por contenido mixto? */
 export function hasMixedContentRisk(appUrl, signalUrl) {
   return /^https:/i.test(appUrl || '') && /^ws:\/\//i.test(signalUrl || '');
+}
+
+/**
+ * ¿Es una dirección de red local, no enrutable desde internet?
+ * `169.254.x` es link-local: tampoco sirve entre dispositivos de la misma red.
+ */
+export function isLanAddress(url) {
+  let host = '';
+  try {
+    host = new URL(String(url || '')).hostname;
+  } catch {
+    return false;
+  }
+  if (!host || host === 'localhost') return false;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
+    if (host.startsWith('127.')) return false;
+    return true;
+  }
+  return /\.local$/i.test(host);
+}
+
+/** `169.254.x.x` no lo alcanza ningún otro equipo. */
+export function isLinkLocal(url) {
+  try {
+    return /^169\.254\./.test(new URL(String(url || '')).hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** ¿La app del teléfono se sirve por HTTPS? */
+export function isSecureApp(appUrl) {
+  return /^https:/i.test(String(appUrl || ''));
+}
+
+/**
+ * Diagnóstico de un camino de vinculación: si funciona, por qué no, y qué
+ * haría falta. Esto evita el peor caso real: que el operador vea «No
+ * vinculado» y no tenga forma de saber si es la app, la red o el servidor.
+ *
+ * `kind`:
+ *  - `relay`  PC→relay saliente. La única ruta que funciona fuera de la LAN.
+ *  - `lan`    teléfono→PC directo. Solo sirve si la página del teléfono NO es
+ *             HTTPS (contenido mixto) y el navegador tiene contexto seguro
+ *             cámara: `https://` o, en iOS, tampoco alcanza el `http://` local.
+ *  - `proxy`  servicio público de señalización (Vercel u otro).
+ *
+ * @returns {{ok:boolean, kind:string, reason:string, code:string}}
+ */
+export function describePairingRoute({ appUrl = '', signalUrl = '', kind = 'lan' } = {}) {
+  const secureApp = isSecureApp(appUrl);
+  const wsInsecure = /^ws:\/\//i.test(String(signalUrl || ''));
+  const linkLocal = isLinkLocal(signalUrl);
+
+  if (kind === 'lan') {
+    if (secureApp && wsInsecure) {
+      return {
+        ok: false,
+        kind,
+        code: 'mixed-content',
+        reason:
+          'La app del teléfono está en HTTPS y la señalización sería ws:// local: el navegador la bloquea (contenido mixto).',
+      };
+    }
+    if (linkLocal) {
+      return {
+        ok: false,
+        kind,
+        code: 'link-local',
+        reason:
+          'La PC solo tiene una dirección link-local (169.254.x): ningún teléfono la alcanza. Conectá la PC a la red del estudio.',
+      };
+    }
+    if (wsInsecure) {
+      // `http://` de una IP no es contexto seguro: en iOS `navigator.mediaDevices`
+      // ni existe, y el permiso de cámara se bloquea en todos los navegadores.
+      return {
+        ok: false,
+        kind,
+        code: 'insecure-origin',
+        reason:
+          'La página del teléfono iría por http:// y el navegador no da cámara en conexiones inseguras (en iPhone, la cámara ni aparece). No es un respaldo usable.',
+      };
+    }
+    return { ok: true, kind, code: 'ok', reason: 'Red local cifrada.' };
+  }
+
+  if (kind === 'proxy') {
+    if (wsInsecure) {
+      return {
+        ok: false,
+        kind,
+        code: 'insecure-signaling',
+        reason: 'El servicio de señalización no usa TLS (ws://): no sirve en internet.',
+      };
+    }
+    return { ok: true, kind, code: 'ok', reason: 'Página HTTPS con señalización WSS.' };
+  }
+
+  // relay
+  if (!signalUrl) {
+    return { ok: false, kind: 'relay', code: 'no-relay', reason: 'No hay relay configurado en el paquete.' };
+  }
+  if (wsInsecure) {
+    return {
+      ok: false,
+      kind: 'relay',
+      code: 'insecure-signaling',
+      reason: 'El relay debe ser wss://: por ws:// el secreto y la señalización viajan en claro.',
+    };
+  }
+  return { ok: true, kind: 'relay', code: 'ok', reason: 'Túnel cifrado hacia el relay.' };
 }
 
 /**

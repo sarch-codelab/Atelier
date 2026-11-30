@@ -70,9 +70,11 @@ if [[ -f .env ]]; then
 else
   umask 077
   {
-    echo "PHONE_RELAY_SECRET=$(openssl rand -base64 36 | tr -d '\n')"
+    # Ya no se genera secreto de relay: las instalaciones se identifican con su
+    # propia clave. El único secreto es el de TURN, que nunca sale del servidor.
     echo "PHONE_ALLOWED_ORIGINS=https://atelier-graphics.vercel.app"
     echo "TURN_SECRET=$(openssl rand -base64 36 | tr -d '\n')"
+    echo "PHONE_TURN_URLS=turn:${DOMAIN}:3478,turns:${DOMAIN}:5349"
     echo "TURN_REALM=${DOMAIN}"
     echo "TURN_EXTRA_ARGS="
   } > .env
@@ -103,24 +105,22 @@ for attempt in $(seq 1 30); do
 done
 
 say "7/7 Listo"
-HOST_SECRET="$(grep '^PHONE_RELAY_SECRET=' .env | cut -d= -f2-)"
-TURN_SECRET="$(grep '^TURN_SECRET=' .env | cut -d= -f2-)"
 cat <<EOF
 
-El relay está en marcha. Para compilar el .exe, en la máquina que empaqueta:
+El relay está en marcha y el TURN también. Para compilar el .exe:
 
-  PHONE_RELAY_SECRET='${HOST_SECRET}' \\
   node scripts/embed-phone-config.mjs \\
     --relay wss://${DOMAIN}/relay \\
-    --turn turn:${DOMAIN}:3478 \\
-    --turn turns:${DOMAIN}:5349 \\
-    --turn-secret '${TURN_SECRET}' \\
     --app https://atelier-graphics.vercel.app/
 
   npm run pack
 
-Copia ese bloque ahora: los secretos no se vuelven a mostrar y no están en git.
-Después, guardarlo en el gestor de contraseñas del canal.
+No hay secretos que copiar ni guardar: cada instalación genera su clave al
+primer arranque y el relay le da su token. El secreto de TURN se queda en este
+servidor (archivo .env, permisos 600) y no está en git.
+
+Si algún día hay que rotarlo: editá TURN_SECRET en .env y `docker compose up -d`.
+Las instalaciones no se enteran.
 
 Estado:   docker compose ps
 Registros: docker compose logs -f relay

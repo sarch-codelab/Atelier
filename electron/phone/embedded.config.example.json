@@ -1,15 +1,13 @@
 {
+  "_comentario": "Esto viaja dentro del .exe y es público. Sin secretos: cada instalación genera su clave y pide su token; el TURN se pide al relay en /turn.",
   "relayUrl": "wss://relay.atelier.tv/relay",
-  "relaySecret": "<secreto de host, mínimo 24 caracteres>",
   "relayRoom": "atelier-phone",
   "appUrl": "https://atelier-graphics.vercel.app/",
   "iceServers": [
-    { "urls": "stun:stun.l.google.com:19302" },
-    { "urls": "turn:relay.atelier.tv:3478" },
-    { "urls": "turns:relay.atelier.tv:5349" }
+    { "urls": "stun:stun.l.google.com:19302" }
   ],
-  "turnUrls": ["turn:relay.atelier.tv:3478", "turns:relay.atelier.tv:5349"],
-  "turnSecret": "<secreto compartido de coturn (REST API)>",
+  "turnUrls": [],
+  "turnSecret": "",
   "turnUsername": "atelier",
   "turnTtlSeconds": 3600
 }

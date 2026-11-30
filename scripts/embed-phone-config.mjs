@@ -5,18 +5,23 @@
  *
  * Uso típico (una sola vez, por el que compila el instalador):
  *
- *   PHONE_RELAY_SECRET=… node scripts/embed-phone-config.mjs \
+ *   node scripts/embed-phone-config.mjs \
  *     --relay wss://relay.atelier.tv/relay \
- *     --turn turn:relay.atelier.tv:3478 --turn-secret … \
  *     --app https://atelier-graphics.vercel.app/
  *
- * Luego `npm run pack`. El JSON queda dentro del asar y nadie más lo ve.
+ * Luego `npm run pack`. El JSON queda dentro del asar.
  *
- * Reglas:
- *  - el secreto del host NUNCA va en la URL ni en la línea de comandos sin
- *    querer: se toma de `PHONE_RELAY_SECRET` y se valida el largo;
- *  - si falta algo, el script falla en vez de generar un paquete a medias;
- *  - `--check` solo valida y muestra qué quedaría (sin escribir).
+ * Lo que NO se escribe acá, a propósito:
+ *  - el secreto del relay: cada instalación se identifica con su propia clave
+ *    y pide un token (ver electron/phone/identity.mjs);
+ *  - el secreto de TURN: las credenciales temporales las emite el relay en
+ *    `/turn`, con el secreto de coturn que nunca sale del servidor.
+ *
+ * Cualquier secreto que viaje en el instalador se puede extraer, y uno
+ * compartido sirve para suplantar a todos los clientes. Este script se niega a
+ * escribir uno aunque se lo pidan.
+ *
+ * `--check` solo valida y muestra qué quedaría (sin escribir).
  */
 
 import fs from 'node:fs';
@@ -40,33 +45,34 @@ const values = (name) => {
 };
 
 const relayUrl = value('relay', process.env.ATELIER_PHONE_RELAY_URL || '');
-const relaySecret = String(process.env.PHONE_RELAY_SECRET || process.env.ATELIER_PHONE_RELAY_SECRET || '');
-const turnUrls = values('turn');
-const turnSecret = value('turn-secret', process.env.ATELIER_PHONE_TURN_SECRET || '');
-const turnUsername = value('turn-user', process.env.ATELIER_PHONE_TURN_USER || 'atelier');
 const appUrl = value('app', process.env.ATELIER_PHONE_APP_URL || 'https://atelier-graphics.vercel.app/');
 const stun = values('stun');
 
 const problems = [];
 if (!relayUrl) problems.push('falta --relay wss://…/relay');
-else if (!/^wss:\/\//i.test(relayUrl)) problems.push('el relay debe ser wss:// (el secreto viaja en una cabecera)');
-if (!relaySecret) problems.push('falta PHONE_RELAY_SECRET');
-else if (relaySecret.length < 24) problems.push('PHONE_RELAY_SECRET debe tener al menos 24 caracteres');
-if (!turnUrls.length) problems.push('falta --turn turn:host:3478 (sin TURN el video no sale del NAT móvil)');
-if (turnUrls.length && !turnSecret) problems.push('falta --turn-secret (credenciales TURN temporales)');
+else if (!/^wss:\/\//i.test(relayUrl)) {
+  problems.push('el relay debe ser wss:// (por ws:// el token y la señalización viajan en claro)');
+}
+// Se rechaza explícitamente si alguien intenta empaquetar un secreto maestro.
+if (value('relay-secret', '') || process.env.PHONE_RELAY_SECRET) {
+  problems.push(
+    'no se empaqueta PHONE_RELAY_SECRET: cada instalación usa su propia clave. Un secreto compartido en el .exe se extrae y sirve para suplantar a todos los clientes',
+  );
+}
+if (value('turn-secret', '') || process.env.ATELIER_PHONE_TURN_SECRET) {
+  problems.push(
+    'no se empaqueta el secreto de TURN: el relay emite credenciales temporales en /turn. Un secreto de coturn en el .exe da TURN gratis a cualquiera',
+  );
+}
 
 const config = {
   relayUrl,
-  relaySecret,
   relayRoom: value('room', 'atelier-phone'),
   appUrl,
-  iceServers: [
-    ...(stun.length ? stun : ['stun:stun.l.google.com:19302']).map((urls) => ({ urls })),
-    ...turnUrls.map((urls) => ({ urls })),
-  ],
-  turnUrls,
-  turnSecret,
-  turnUsername,
+  iceServers: (stun.length ? stun : ['stun:stun.l.google.com:19302']).map((urls) => ({ urls })),
+  turnUrls: [],
+  turnSecret: '',
+  turnUsername: 'atelier',
   turnTtlSeconds: Number(value('turn-ttl', '3600')) || 3600,
 };
 
@@ -76,12 +82,7 @@ if (problems.length) {
   process.exit(1);
 }
 
-// Lo que se muestra omite el secreto, igual que los registros de la app.
-const shown = {
-  ...config,
-  relaySecret: `${relaySecret.slice(0, 4)}… (${relaySecret.length} caracteres)`,
-  turnSecret: turnSecret ? `${turnSecret.slice(0, 4)}… (${turnSecret.length} caracteres)` : '',
-};
+const shown = { ...config };
 
 if (args.includes('--check')) {
   console.log('Configuración embebida válida:');

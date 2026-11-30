@@ -36,7 +36,12 @@ const FACTORY = Object.freeze({
   relayRoom: 'atelier-phone',
   /** Servidores ICE que se reparten al teléfono (STUN y TURN). */
   iceServers: [],
-  /** Credenciales TURN temporales (coturn REST), si el relay las emite. */
+  /**
+   * El TURN se descubre en tiempo de ejecución: la PC le pide al relay su URL y
+   * sus credenciales temporales. Así el instalador no lleva el secreto de
+   * coturn —que es un maestro y daría TURN gratis a cualquiera que lo extraiga.
+   * `turnUrls` queda solo para instalaciones con un TURN propio y fijo.
+   */
   turnUrls: [],
   turnSecret: '',
   turnUsername: 'atelier',

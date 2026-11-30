@@ -17,16 +17,23 @@ services:
     restart: unless-stopped
     working_dir: /app
     # Se monta el relay tal cual vive en el repo: no hay copia que se desfase.
-    volumes:
-      - ../../scripts/relay-server.mjs:/app/relay-server.mjs:ro
-      - relay-node-modules:/app/node_modules
     command: >
       sh -c "npm install --omit=dev --no-audit --no-fund ws@8 &&
              node relay-server.mjs --host 0.0.0.0 --port 8787
              --origin ${PHONE_ALLOWED_ORIGINS:-https://atelier-graphics.vercel.app}"
     environment:
-      PHONE_RELAY_SECRET: ${PHONE_RELAY_SECRET:?falta PHONE_RELAY_SECRET}
       PHONE_ALLOWED_ORIGINS: ${PHONE_ALLOWED_ORIGINS:-https://atelier-graphics.vercel.app}
+      # TURN: el relay firma credenciales temporales con este secreto. Nunca
+      # viaja al .exe; solo vive acá y en coturn.
+      PHONE_TURN_URLS: ${PHONE_TURN_URLS:-turn:relay.atelier.tv:3478,turns:relay.atelier.tv:5349}
+      PHONE_TURN_SECRET: ${TURN_SECRET:?falta TURN_SECRET}
+      PHONE_TURN_TTL: ${TURN_TTL:-3600}
+      # Tokens de instalación persistentes (sobreviven a un reinicio del relay).
+      PHONE_RELAY_STATE: /data/relay-state.json
+    volumes:
+      - ../../scripts/relay-server.mjs:/app/relay-server.mjs:ro
+      - relay-node-modules:/app/node_modules
+      - relay-state:/data
     ports:
       - "127.0.0.1:8787:8787"
     healthcheck:
@@ -65,6 +72,7 @@ services:
       - caddy-config:/config
 
 volumes:
+  relay-state:
   relay-node-modules:
   caddy-data:
   caddy-config:
