@@ -41,7 +41,7 @@ Teléfono (HTTPS)  ──wss──▶  Vercel /api/phone-signal  ──wss──
 | --- | --- | --- |
 | `PHONE_UPSTREAM` | `wss://atelier-pc.túnel.midominio.com/signal` | WebSocket real de la PC (a través del túnel). |
 | `PHONE_RELAY_SECRET` | `cadena-aleatoria-larga` | Token que la PC exige en el query. **Nunca** en el frontend. |
-| `PHONE_ALLOWED_ORIGINS` | `https://atelier-phone.vercel.app` | Orígenes autorizados (separados por coma). |
+| `PHONE_ALLOWED_ORIGINS` | `https://atelier-graphics.vercel.app` | Orígenes autorizados (separados por coma). |
 
 Configurá en Atelier Phone (PC) la URL pública con el token y el mismo secreto:
 
@@ -49,7 +49,7 @@ Configurá en Atelier Phone (PC) la URL pública con el token y el mismo secreto
 {
   "publicSignalUrl": "wss://tu-app.vercel.app/api/phone-signal",
   "relaySecret": "<secreto>",
-  "appUrl": "https://atelier-phone.vercel.app/",
+  "appUrl": "https://atelier-graphics.vercel.app/",
   "tlsCert": "C:/certs/fullchain.pem",
   "tlsKey": "C:/certs/privkey.pem"
 }
@@ -65,7 +65,7 @@ La página `/phone` y `/api/pair` también se pueden proxear con `vercel.json`
 (`rewrites`). Para el QR, generá el enlace apuntando a Vercel:
 
 ```text
-https://atelier-phone.vercel.app/#pt=<token con ws=wss://tu-app.vercel.app/api/phone-signal>
+https://atelier-graphics.vercel.app/#pt=<token con ws=wss://tu-app.vercel.app/api/phone-signal>
 ```
 
 ## Riesgos

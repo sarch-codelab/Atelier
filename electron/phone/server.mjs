@@ -103,9 +103,20 @@ export class PhoneSignalingServer {
     this.now = options.now || (() => Date.now());
     this.logger = options.logger || (() => {});
     this.onEvent = options.onEvent || (() => {});
+    /** Aviso de que se envió una oferta nueva (para integrar con el receptor). */
+    this.onOfferSent = typeof options.onOfferSent === 'function' ? options.onOfferSent : null;
     this.tls = options.tls || null;
     /** Si está definido, el WebSocket exige ?rt=<secreto> (proxy público). */
     this.relaySecret = typeof options.relaySecret === 'string' ? options.relaySecret : '';
+    /**
+     * Detrás de un reverse proxy (nginx, Caddy, túnel) las cabeceras
+     * `x-forwarded-*` las escribe el proxy y se pueden confiar. Expuesto
+     * directamente, las escribe el cliente: confiarlas permitiría falsificar
+     * el host (y con él el origen propio y la IP de los límites).
+     */
+    this.trustProxy = options.trustProxy === true;
+    /** Host canónico para el chequeo de origen (lo usa el despliegue público). */
+    this.publicHost = typeof options.publicHost === 'string' ? options.publicHost.trim() : '';
     this.extraOrigins = new Set(
       (options.extraOrigins || []).map(safeOrigin).filter(Boolean),
     );
@@ -253,7 +264,9 @@ export class PhoneSignalingServer {
 
   requestBase(req) {
     const secure = this.isSecureRequest(req);
-    const host = String(req.headers['x-forwarded-host'] || req.headers.host || `127.0.0.1:${this.port}`)
+    if (this.publicHost) return `${secure ? 'https' : 'http'}://${this.publicHost}`;
+    const forwarded = this.trustProxy ? req.headers['x-forwarded-host'] : '';
+    const host = String(forwarded || req.headers.host || `127.0.0.1:${this.port}`)
       .split(',')[0]
       .trim();
     return `${secure ? 'https' : 'http'}://${host}`;
@@ -351,7 +364,7 @@ export class PhoneSignalingServer {
   }
 
   clientIp(req) {
-    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    const forwarded = this.trustProxy ? String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() : '';
     return forwarded || req.socket?.remoteAddress || '';
   }
 
@@ -757,7 +770,10 @@ export class PhoneSignalingServer {
       iceRestart: options.iceRestart === true,
       at: this.now(),
     });
-    if (sent) this.links.setPcState(this.links.get(linkId), 'conectando', 'oferta WebRTC enviada');
+    if (sent) {
+      this.links.setPcState(this.links.get(linkId), 'conectando', 'oferta WebRTC enviada');
+      this.onOfferSent?.({ linkId, pcId, sdp, iceRestart: options.iceRestart === true });
+    }
     return sent;
   }
 

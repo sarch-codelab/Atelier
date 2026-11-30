@@ -125,7 +125,7 @@ ATELIER genera dentro de la app va en el **hash** (no viaja al servidor al
 abrirse) y la dirección del servicio viaja adentro del payload:
 
 ```text
-https://atelier-phone.vercel.app/#pt=<base64url(JSON)>
+https://atelier-graphics.vercel.app/#pt=<base64url(JSON)>
 
 JSON = { "v": 1, "ws": "wss://senales.midominio.com/signal", "code": "ABCDEFGH", "label": "Calle" }
 ```
@@ -335,7 +335,7 @@ Se guarda dentro de `atelier-config.json` del equipo, bajo la clave `phone`:
 | Clave | Por defecto | Qué hace |
 | --- | --- | --- |
 | `enabled` | `false` | Nada se abre al iniciar la app; el servicio arranca al activarlo. |
-| `appUrl` | `https://atelier-phone.vercel.app/` | App del QR. |
+| `appUrl` | `https://atelier-graphics.vercel.app/` | App del QR. |
 | `publicSignalUrl` | `''` | `wss://…/signal` del servicio público. Vacío = solo LAN. |
 | `port` | `null` | Puerto fijo; vacío elige uno libre. |
 | `pairingTtlMinutes` | `5` | Vigencia del código (1–30). |

@@ -382,7 +382,7 @@ function PhoneConfigForm({
         <span>URL pública de Atelier Phone</span>
         <input
           type="text"
-          placeholder="https://atelier-phone.vercel.app/"
+          placeholder="https://atelier-graphics.vercel.app/"
           value={draft.appUrl}
           onChange={(event) => set({ appUrl: event.target.value })}
         />

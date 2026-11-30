@@ -4,7 +4,7 @@
  * Uso:
  *   node scripts/phone-server.mjs [--port 8425] [--tls-cert cert.pem --tls-key key.pem]
  *                                 [--turn turn:host:3478] [--relay-secret s]
- *                                 [--app-origin https://atelier-phone.vercel.app] [--verbose]
+ *                                 [--app-origin https://atelier-graphics.vercel.app] [--verbose]
  *
  * Pensado para:
  *  - probar el servidor en desarrollo (LAN o detrás de un proxy TLS);
@@ -32,7 +32,7 @@ const tlsCert = value('tls-cert', '');
 const tlsKey = value('tls-key', '');
 const verbose = flag('verbose');
 const relaySecret = value('relay-secret', process.env.PHONE_RELAY_SECRET || '');
-const appOrigin = value('app-origin', 'https://atelier-phone.vercel.app');
+const appOrigin = value('app-origin', 'https://atelier-graphics.vercel.app');
 const iceServers = [
   { urls: 'stun:stun.l.google.com:19302' },
   ...(value('turn', '') ? [{ urls: value('turn') }] : []),

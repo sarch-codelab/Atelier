@@ -346,7 +346,7 @@ test('el WebSocket solo acepta el origen de la app del teléfono o el propio', a
     port: 0,
     heartbeat: false,
     logger,
-    extraOrigins: ['https://atelier-phone.vercel.app'],
+    extraOrigins: ['https://atelier-graphics.vercel.app'],
   });
   await local.start();
   const rejected = await new Promise((resolve) => {
@@ -361,13 +361,86 @@ test('el WebSocket solo acepta el origen de la app del teléfono o el propio', a
 
   const accepted = await new Promise((resolve) => {
     const socket = new WebSocket(`ws://127.0.0.1:${local.port}/signal`, {
-      origin: 'https://atelier-phone.vercel.app',
+      origin: 'https://atelier-graphics.vercel.app',
     });
     socket.on('open', () => resolve(true));
     socket.on('error', () => resolve(false));
   });
   assert.equal(accepted, true);
   await local.stop();
+});
+
+test('el origen de producción de Atelier Phone se acepta y uno parecido no', async () => {
+  const { PhoneSignalingServer } = await import('../electron/phone/server.mjs');
+  const local = new PhoneSignalingServer({
+    host: '127.0.0.1',
+    port: 0,
+    heartbeat: false,
+    logger,
+    extraOrigins: ['https://atelier-graphics.vercel.app'],
+  });
+  await local.start();
+  const attempt = (origin) =>
+    new Promise((resolve) => {
+      const socket = new WebSocket(`ws://127.0.0.1:${local.port}/signal`, { origin });
+      socket.on('open', () => {
+        socket.close();
+        resolve('open');
+      });
+      socket.on('unexpected-response', (_req, response) => resolve(response.statusCode));
+      socket.on('error', () => resolve('error'));
+    });
+  assert.equal(await attempt('https://atelier-graphics.vercel.app'), 'open');
+  // Homógrafos y subdominios ajenos siguen fuera.
+  assert.equal(await attempt('https://atelier-graphics.vercel.app.evil.example'), 403);
+  assert.equal(await attempt('https://atelier-graphics.vercel.app:8443'), 403);
+  assert.equal(await attempt('http://atelier-graphics.vercel.app'), 403);
+  await local.stop();
+});
+
+test('sin trustProxy, x-forwarded-host no permite falsificar el origen propio', async () => {
+  const { PhoneSignalingServer } = await import('../electron/phone/server.mjs');
+  const local = new PhoneSignalingServer({ host: '127.0.0.1', port: 0, heartbeat: false, logger });
+  await local.start();
+  // Un atacante intenta que su origen parezca el propio declarando el host.
+  const forged = await new Promise((resolve) => {
+    const socket = new WebSocket(`ws://127.0.0.1:${local.port}/signal`, {
+      origin: 'https://malo.example',
+      headers: { 'x-forwarded-host': 'malo.example' },
+    });
+    socket.on('open', () => {
+      socket.close();
+      resolve('open');
+    });
+    socket.on('unexpected-response', (_req, response) => resolve(response.statusCode));
+    socket.on('error', () => resolve('error'));
+  });
+  assert.equal(forged, 403);
+  await local.stop();
+
+  // Con trustProxy (detrás de un proxy real) el host reenviado sí se usa.
+  const proxied = new PhoneSignalingServer({
+    host: '127.0.0.1',
+    port: 0,
+    heartbeat: false,
+    logger,
+    trustProxy: true,
+  });
+  await proxied.start();
+  const allowed = await new Promise((resolve) => {
+    const socket = new WebSocket(`ws://127.0.0.1:${proxied.port}/signal`, {
+      origin: 'https://malo.example',
+      headers: { 'x-forwarded-host': 'malo.example', 'x-forwarded-proto': 'https' },
+    });
+    socket.on('open', () => {
+      socket.close();
+      resolve('open');
+    });
+    socket.on('unexpected-response', (_req, response) => resolve(response.statusCode));
+    socket.on('error', () => resolve('error'));
+  });
+  assert.equal(allowed, 'open');
+  await proxied.stop();
 });
 
 test('con secreto de relay, el WebSocket exige el token del proxy', async () => {

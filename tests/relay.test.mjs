@@ -37,7 +37,7 @@ before(async () => {
     createRelayHandler({
       upstream: `ws://127.0.0.1:${upstreamPort}/signal`,
       secret: 'secreto-de-prueba-suficientemente-largo',
-      allowedOrigins: ['https://atelier-phone.vercel.app'],
+      allowedOrigins: ['https://atelier-graphics.vercel.app'],
       logger: { error: () => {} },
     }),
   );
@@ -52,7 +52,7 @@ after(async () => {
 
 test('el proxy reenvía mensajes al servicio real y agrega el token de relay', async () => {
   const socket = new WebSocket(`ws://127.0.0.1:${proxyPort}/api/phone-signal?rt=secreto-de-prueba-suficientemente-largo`, {
-    origin: 'https://atelier-phone.vercel.app',
+    origin: 'https://atelier-graphics.vercel.app',
   });
   const messages = [];
   socket.on('message', (data) => messages.push(JSON.parse(String(data))));
@@ -72,7 +72,7 @@ test('el proxy reenvía mensajes al servicio real y agrega el token de relay', a
 
 test('el proxy rechaza sin token o con origen ajeno', async () => {
   const withoutToken = new WebSocket(`ws://127.0.0.1:${proxyPort}/api/phone-signal`, {
-    origin: 'https://atelier-phone.vercel.app',
+    origin: 'https://atelier-graphics.vercel.app',
   });
   const rejected = await new Promise((resolve) => {
     withoutToken.once('error', () => resolve(true));

@@ -147,8 +147,11 @@ export class PhoneService {
       graceMs: config.graceSeconds * 1000,
       logger: this.log,
       onEvent: (event) => this.onServerEvent(event),
+      onOfferSent: (payload) => this.notifyOfferSent(payload),
       // La app del teléfono (Vercel) y el proxy público se autorizan en el WS.
-      extraOrigins: [normalizeAppUrl(config.appUrl)],
+      extraOrigins: normalizeAppUrl(config.appUrl)
+        ? [normalizeAppUrl(config.appUrl), 'https://atelier-graphics.vercel.app']
+        : ['https://atelier-graphics.vercel.app'],
       relaySecret: config.relaySecret,
     };
   }
@@ -313,6 +316,16 @@ export class PhoneService {
   /* ---------------------------------------------------------------- */
   /* puente con el renderer                                           */
   /* ---------------------------------------------------------------- */
+
+  /** Se reenvía al receptor cuando el servicio entrega una oferta al teléfono. */
+  notifyOfferSent(payload) {
+    if (!payload) return;
+    this.host?.onOfferSent?.(payload.linkId, {
+      pcId: payload.pcId,
+      sdp: payload.sdp,
+      iceRestart: payload.iceRestart === true,
+    });
+  }
 
   onServerEvent(event) {
     const host = this.host;

@@ -8,6 +8,177 @@ import { afterEach, test } from 'node:test';
 
 import { PhoneService, createTurnCredentialProvider, qrSvg } from '../electron/phone/service.mjs';
 
+
+/* ------------------------------------------------------------------ */
+/* cadena real: WebSocket -> servicio -> receptor -> oferta al teléfono */
+/* ------------------------------------------------------------------ */
+
+test('un restart del teléfono llega al receptor y este responde con una oferta nueva', async () => {
+  const { PhoneService } = await import('../electron/phone/service.mjs');
+  const { PhoneReceiver } = await import('../src/phone/receiver');
+  const { WebSocket } = await import('ws');
+
+  class FakeStream {
+    tracks: any[] = [];
+    addTrack(track: any) {
+      if (!this.tracks.includes(track)) this.tracks.push(track);
+    }
+    removeTrack(track: any) {
+      this.tracks = this.tracks.filter((item) => item !== track);
+    }
+    getTracks() {
+      return [...this.tracks];
+    }
+    getVideoTracks() {
+      return this.tracks.filter((track) => track.kind === 'video');
+    }
+    getAudioTracks() {
+      return this.tracks.filter((track) => track.kind === 'audio');
+    }
+  }
+  class FakePeerConnection {
+    static instances: FakePeerConnection[] = [];
+    connectionState = 'new';
+    iceConnectionState = 'new';
+    signalingState = 'stable';
+    localDescription: any = null;
+    remoteDescription: any = null;
+    onicecandidate: any = null;
+    ontrack: any = null;
+    onconnectionstatechange: any = null;
+    oniceconnectionstatechange: any = null;
+    constructor(public config: any) {
+      FakePeerConnection.instances.push(this);
+    }
+    addTransceiver() {}
+    async createOffer() {
+      this.signalingState = 'have-local-offer';
+      return { type: 'offer', sdp: 'v=0 oferta' };
+    }
+    async setLocalDescription(description: any) {
+      this.localDescription = description;
+    }
+    async setRemoteDescription(description: any) {
+      this.remoteDescription = description;
+      this.signalingState = 'stable';
+    }
+    async addIceCandidate() {}
+    async getStats() {
+      return new Map();
+    }
+    close() {
+      this.connectionState = 'closed';
+    }
+    emit(state: string) {
+      this.connectionState = state;
+      this.onconnectionstatechange?.();
+    }
+  }
+  const previous = {
+    RTCPeerConnection: (globalThis as any).RTCPeerConnection,
+    MediaStream: (globalThis as any).MediaStream,
+    window: (globalThis as any).window,
+  };
+  (globalThis as any).RTCPeerConnection = FakePeerConnection;
+  (globalThis as any).MediaStream = FakeStream;
+  // El receptor usa window.setTimeout/setInterval (renderer).
+  (globalThis as any).window = {
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
+    setInterval: globalThis.setInterval,
+    clearInterval: globalThis.clearInterval,
+  };
+
+  // Receptor real (el mismo de la app) conectado al servicio real.
+  let receiver: any;
+  const host = {
+    onPeer: () => {},
+    onAnswer: (linkId: string, pcId: string, sdp: string) => receiver?.applyAnswer(linkId, pcId, sdp),
+    onCandidate: () => {},
+    onRestart: (linkId: string, _pcId: string, reason: string) => receiver?.restart(linkId, reason),
+    onClose: () => {},
+    onLink: () => {},
+    onLinks: () => {},
+    onOfferSent: () => {
+      /* el receptor es quien originó la oferta; no necesita reenviarla */
+    },
+  };
+  receiver = new PhoneReceiver(
+    {
+      offer: (linkId: string, pcId: string, sdp: string) => {
+        service.sendOffer(linkId, pcId, sdp);
+      },
+      candidate: () => {},
+      state: () => {},
+      metrics: () => {},
+      log: () => {},
+    },
+    { statsIntervalMs: 10_000, watchdogMs: 10_000, retryBaseMs: 10 },
+  );
+
+  const service = new PhoneService({
+    config: { enabled: false, appUrl: 'https://atelier-graphics.vercel.app/' },
+    loadConfig: () => null,
+    saveConfig: () => {},
+    host,
+    log: () => {},
+  });
+  services.push(service);
+  const started = await service.start();
+  assert.equal(started.ok, true);
+  const port = service.info().port;
+  assert.ok(port);
+
+  const pairing = service.createPairing({ label: 'Chain' });
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/signal`);
+  const inbox: any[] = [];
+  ws.on('message', (data: any) => inbox.push(JSON.parse(String(data))));
+  await new Promise((resolve, reject) => {
+    ws.once('open', resolve);
+    ws.once('error', reject);
+  });
+  ws.send(JSON.stringify({ v: 1, type: 'hello', code: pairing.code }));
+  const waitFor = (type: string, timeoutMs = 4000) =>
+    new Promise<any>((resolve, reject) => {
+      const startedAt = Date.now();
+      const timer = setInterval(() => {
+        const found = inbox.find((message) => message.type === type);
+        if (found) {
+          clearInterval(timer);
+          resolve(found);
+        } else if (Date.now() - startedAt > timeoutMs) {
+          clearInterval(timer);
+          reject(new Error(`timeout esperando ${type}; recibido ${inbox.map((m) => m.type).join(',')}`));
+        }
+      }, 20);
+    });
+
+  const welcome = await waitFor('welcome');
+  const link = service.links().find((item: any) => item.id === welcome.linkId);
+  assert.ok(link);
+  receiver.ensure(link, []);
+  receiver.offer(link.id);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const first = await waitFor('offer');
+
+  // El reportero cambia de cámara: el teléfono pide renegociar.
+  inbox.length = 0;
+  ws.send(
+    JSON.stringify({ v: 1, type: 'signal', kind: 'restart', pcId: first.pcId, reason: 'cambié a la cámara frontal' }),
+  );
+  const second = await waitFor('offer');
+  assert.notEqual(second.pcId, first.pcId, 'la PC renegocia con una conexión nueva');
+  assert.match(second.sdp, /^v=0/);
+  assert.equal(receiver.signalRestored(link.id), false, 'el enlace de medios se rehizo');
+
+  ws.close();
+  receiver.destroyAll();
+  (globalThis as any).RTCPeerConnection = previous.RTCPeerConnection;
+  (globalThis as any).MediaStream = previous.MediaStream;
+  if (previous.window === undefined) delete (globalThis as any).window;
+  else (globalThis as any).window = previous.window;
+});
+
 const services: PhoneService[] = [];
 
 function makeService(initialConfig: Record<string, unknown> | null = null) {
@@ -46,7 +217,7 @@ test('guardar configuración solo toca la sección phone', async () => {
     saveConfig: (phone) => saveCalls.push(phone),
   });
   services.push(service);
-  const config = service.setConfig({ appUrl: 'https://atelier-phone.vercel.app/', publicSignalUrl: 'https://senales.example.com' });
+  const config = service.setConfig({ appUrl: 'https://atelier-graphics.vercel.app/', publicSignalUrl: 'https://senales.example.com' });
   assert.equal(config.publicSignalUrl, 'wss://senales.example.com/signal');
   assert.equal(saveCalls.length, 1);
   assert.equal(saveCalls[0].publicSignalUrl, 'wss://senales.example.com/signal');
@@ -67,7 +238,7 @@ test('iniciar entrega vinculación con QR, enlace local y advertencias honestas'
   assert.match(pairing.displayCode, /^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
   assert.match(pairing.qrSvg, /^<svg/);
   assert.match(pairing.localLink, /^http:\/\/[^ ]+\/phone\?c=/);
-  assert.match(pairing.appLink, /^https:\/\/atelier-phone\.vercel\.app\/#pt=/);
+  assert.match(pairing.appLink, /^https:\/\/atelier-graphics\.vercel\.app\/#pt=/);
   // Sin WSS público, la app HTTPS no puede hablar con una LAN: se avisa.
   assert.ok(pairing.warnings.some((warning) => warning.includes('HTTPS')));
   assert.ok(pairing.warnings.some((warning) => warning.includes('LAN')));
@@ -145,7 +316,7 @@ test('el token de relay nunca viaja en el QR ni en la URL que recibe el teléfon
 });
 
 test('el QR es un SVG real y no contiene el código en texto', () => {
-  const svg = qrSvg('https://atelier-phone.vercel.app/#pt=abc');
+  const svg = qrSvg('https://atelier-graphics.vercel.app/#pt=abc');
   assert.match(svg, /^<svg/);
   assert.match(svg, /<path|<rect/);
   assert.equal(qrSvg(''), '');

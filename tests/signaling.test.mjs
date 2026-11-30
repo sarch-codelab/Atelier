@@ -79,12 +79,12 @@ test('un token manipulado o con esquema inválido se rechaza', () => {
 
 test('el enlace profundo del QR apunta a la app con #pt=', () => {
   const token = encodePairingToken({ ws: 'wss://x/signal', code: 'ABCDEFGH' });
-  const url = buildPairingUrl('https://atelier-phone.vercel.app/', token);
-  assert.equal(url, `https://atelier-phone.vercel.app/#pt=${token}`);
+  const url = buildPairingUrl('https://atelier-graphics.vercel.app/', token);
+  assert.equal(url, `https://atelier-graphics.vercel.app/#pt=${token}`);
   const parsed = parsePairingUrl(url);
   assert.equal(parsed.code, 'ABCDEFGH');
-  assert.equal(parsePairingUrl('https://atelier-phone.vercel.app/'), null);
-  assert.equal(parsePairingUrl('https://atelier-phone.vercel.app/#pt=@@@'), null);
+  assert.equal(parsePairingUrl('https://atelier-graphics.vercel.app/'), null);
+  assert.equal(parsePairingUrl('https://atelier-graphics.vercel.app/#pt=@@@'), null);
 });
 
 test('la URL pública del servicio se normaliza a wss y ruta /signal', () => {
@@ -101,8 +101,8 @@ test('la URL pública del servicio se normaliza a wss y ruta /signal', () => {
 });
 
 test('se detecta contenido mixto entre app HTTPS y señalización ws:// local', () => {
-  assert.equal(hasMixedContentRisk('https://atelier-phone.vercel.app', 'ws://192.168.0.5:8425/signal'), true);
-  assert.equal(hasMixedContentRisk('https://atelier-phone.vercel.app', 'wss://senales.example.com/signal'), false);
+  assert.equal(hasMixedContentRisk('https://atelier-graphics.vercel.app', 'ws://192.168.0.5:8425/signal'), true);
+  assert.equal(hasMixedContentRisk('https://atelier-graphics.vercel.app', 'wss://senales.example.com/signal'), false);
   assert.equal(hasMixedContentRisk('http://192.168.0.5/phone', 'ws://192.168.0.5/signal'), false);
 });
 
@@ -143,7 +143,7 @@ test('la configuración por defecto no abre el servicio ni inventa URLs', () => 
   const stored = resolvePhoneConfig({
     enabled: true,
     publicSignalUrl: 'https://senales.example.com',
-    appUrl: 'https://atelier-phone.vercel.app/',
+    appUrl: 'https://atelier-graphics.vercel.app/',
     pairingTtlMinutes: 99,
     graceSeconds: 1,
     iceServers: [{ urls: 'ws://no' }],
@@ -178,7 +178,37 @@ test('se rechazan versiones viejas, JSON roto y tipos desconocidos', () => {
   assert.equal(validateClientMessage(12345).ok, false);
 });
 
-test('el teléfono no puede ofertar: solo answer y candidate', () => {
+test('el teléfono puede pedir un reinicio (cambio de cámara o red) sin crear ofertas', () => {
+  // Regresión: la solicitud `restart` es válida y la PC es quien renegocia.
+  const restart = validateClientMessage(
+    JSON.stringify({ v: 1, type: 'signal', kind: 'restart', pcId: 'pc-1', reason: 'cambié de cámara' }),
+  );
+  assert.equal(restart.ok, true);
+  assert.equal(restart.message.kind, 'restart');
+  assert.equal(restart.message.pcId, 'pc-1');
+  assert.equal(restart.message.reason, 'cambié de cámara');
+
+  // Sin motivo también es válido y el motivo se acota.
+  const bare = validateClientMessage(JSON.stringify({ v: 1, type: 'signal', kind: 'restart', pcId: 'pc-1' }));
+  assert.equal(bare.ok, true);
+  const longReason = validateClientMessage(
+    JSON.stringify({ v: 1, type: 'signal', kind: 'restart', pcId: 'pc-1', reason: 'x'.repeat(500) }),
+  );
+  assert.equal(longReason.ok, true);
+  assert.ok(longReason.message.reason.length <= 120);
+
+  // Sigue sin poder ofertar y un restart sin pcId se rechaza.
+  assert.equal(
+    validateClientMessage(JSON.stringify({ v: 1, type: 'signal', kind: 'offer', pcId: 'p' })).ok,
+    false,
+  );
+  assert.equal(validateClientMessage(JSON.stringify({ v: 1, type: 'signal', kind: 'restart' })).ok, false);
+  const unknown = validateClientMessage(JSON.stringify({ v: 1, type: 'signal', kind: 'teleport', pcId: 'p' }));
+  assert.equal(unknown.ok, false);
+  assert.equal(unknown.error.code, 'unsupported');
+});
+
+test('el teléfono no puede ofertar: solo answer, candidate y restart', () => {
   const offer = validateClientMessage(JSON.stringify({ v: 1, type: 'signal', kind: 'offer', pcId: 'p', sdp: 'v=0' }));
   assert.equal(offer.ok, false);
   assert.equal(offer.error.code, 'unsupported');

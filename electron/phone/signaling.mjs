@@ -198,8 +198,16 @@ export function validateClientMessage(raw) {
       if (!candidate) return invalid('protocol', 'Candidate inválido');
       return { ok: true, message: { type: 'signal', pcId, kind: 'candidate', candidate } };
     }
+    // Cambio de cámara, permiso recuperado o red nueva: el teléfono pide una
+    // renegociación y la PC vuelve a ofertar. No crea ofertas por su cuenta.
+    if (data.kind === 'restart') {
+      return {
+        ok: true,
+        message: { type: 'signal', pcId, kind: 'restart', reason: clampString(data.reason, 120) },
+      };
+    }
     // El PC siempre es el oferente: el teléfono solo responde y aporta candidatos.
-    return invalid('unsupported', 'El teléfono solo puede enviar answer/candidate');
+    return invalid('unsupported', 'El teléfono solo puede enviar answer/candidate/restart');
   }
 
   if (type === 'stats') {
@@ -753,7 +761,7 @@ export function defaultPhoneConfig(options = {}) {
     /** URL pública del servicio de señalización (wss://host/signal). */
     publicSignalUrl: '',
     /** URL de la aplicación web del teléfono, para el QR y el enlace. */
-    appUrl: 'https://atelier-phone.vercel.app/',
+    appUrl: 'https://atelier-graphics.vercel.app/',
     /** Puerto del servidor local. null = elegir automáticamente. */
     port: null,
     /** Códigos sin usar vencen a los 5 minutos. */
