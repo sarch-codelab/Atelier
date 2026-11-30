@@ -33,7 +33,22 @@ dura la emisión y TURN necesita puertos UDP. Un VPS pequeño (2 vCPU, 2 GB,
 ~6 USD/mes) alcanza para decenas de teléfonos; el tráfico de señalización son
 unos pocos KB por sesión, así que el costo real es el video que pase por TURN.
 
-## Despliegue (30 minutos, una sola vez)
+## Despliegue en un comando
+
+En un VPS limpio (Ubuntu 24.04), con un registro `A` apuntando el dominio al
+servidor y el firewall del proveedor abierto (ver tabla de abajo):
+
+```bash
+git clone https://github.com/sarch-codelab/Atelier.git
+cd Atelier
+sudo bash deploy/relay/setup.sh relay.atelier.tv tu@correo.com
+```
+
+El script instala Docker, genera los secretos, abre los puertos, levanta relay +
+TURN + TLS y **te imprime el comando exacto** para generar el `.exe`. Es
+idempotente. Lo de abajo es el detalle paso a paso, por si algo falla.
+
+## Despliegue paso a paso (30 minutos, una sola vez)
 
 1. **Servidor**: VPS con Ubuntu 24.04, IP pública. Abrir en el firewall:
 
