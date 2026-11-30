@@ -25,7 +25,7 @@ import {
   createNativeOidcClient,
   decodeJwtPayload,
   verifyJwt,
-} from '../electron/phone/oidc.mjs';
+} from '../scripts/oidc.mjs';
 
 const ISSUER = 'https://id.infinihon.test';
 const CLIENT_ID = 'atelier-studio-native';

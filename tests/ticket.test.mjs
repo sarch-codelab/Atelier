@@ -19,7 +19,7 @@ import {
   redactTicket,
   ticketFromUpgrade,
   TICKET_TTL_MS,
-} from '../electron/phone/ticket.mjs';
+} from '../scripts/ticket.mjs';
 
 test('el ticket es opaco: 43 caracteres, sin datos legibles', () => {
   const store = createTicketStore();

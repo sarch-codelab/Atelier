@@ -180,7 +180,7 @@ Reglas:
 4. El relay **no** lee permisos de un claim del token. Autorización = tabla
    propia. Así, un cambio de permisos no espera a que venza un JWT.
 
-Implementado en `electron/phone/oidc.mjs`: `verifyJwt({ audience, kind })`
+Implementado en `scripts/oidc.mjs`: `verifyJwt({ audience, kind })`
 rechaza `kind: 'access'` cuando el `typ` es de ID token y viceversa, y exige
 `exp` (un token sin vencimiento no pasa).
 
@@ -226,7 +226,7 @@ carrera. Es inherente a cualquier credencial de un uso; mitiga la ventana (30 s,
 no 1 h) y el hecho de que el canal es TLS. Si el canje falla, Field vuelve a
 pedir otro ticket.
 
-Implementado en `electron/phone/ticket.mjs` (emisión, canje, extracción en el
+Implementado en `scripts/ticket.mjs` (emisión, canje, extracción en el
 upgrade, redacción de logs) con 7 pruebas.
 
 ## 9. Arquitectura
@@ -384,10 +384,10 @@ desplegados. Hasta entonces todo es cliente de referencia y pruebas locales.
 Implementado y probado **contra un proveedor de referencia local**, no contra
 InfiniHon:
 
-- `electron/phone/oidc.mjs`: discovery, login PKCE con redirect fijo, `state`,
+- `scripts/oidc.mjs`: discovery, login PKCE con redirect fijo, `state`,
   `nonce`, canje, verificación de ID token contra el JWKS, refresh,
   `verifyJwt` con distinción ID/access.
-- `electron/phone/ticket.mjs`: emisión, canje de un solo uso, extracción en el
+- `scripts/ticket.mjs`: emisión, canje de un solo uso, extracción en el
   upgrade y redacción de logs.
 - `tests/oidc.test.mjs` (13) y `tests/ticket.test.mjs` (7).
 
