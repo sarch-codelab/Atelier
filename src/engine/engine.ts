@@ -1,6 +1,13 @@
 import type { Scene, Source, SourceKind, TransitionType } from '../types';
 import { addLog, getState, setActiveScene, setAdRuntime, setPreviewScene, subscribe } from '../state/store';
+import { phoneBridge } from '../phone/bridge';
+import { describeStream } from '../phone/retry';
 import { buildRtmpUrl, fileStamp, mediaUrl, pickRecorderFormat, type RecorderFormat } from './media';
+
+/** Fuente de Atelier Phone sin teléfono vinculado: no se crea decodificador. */
+function phoneUnlinked(source: Source): boolean {
+  return source.kind === 'phone' && !source.phoneLinkId;
+}
 
 interface Handle {
   key: string;
@@ -27,6 +34,7 @@ function sourceKey(source: Source): string {
     source.deviceId || '',
     source.url || '',
     source.streamFormat || '',
+    source.phoneLinkId || '',
     source.playlist ? `${source.playlist.length}:${source.playlist[0] || ''}` : '',
   ].join('|');
 }
@@ -37,7 +45,7 @@ function drawable(el: HTMLVideoElement | HTMLImageElement | undefined) {
   return el.complete && el.naturalWidth > 0;
 }
 
-const VISUAL_KINDS: SourceKind[] = ['media', 'playlist', 'image', 'camera', 'display', 'mjpeg', 'stream'];
+const VISUAL_KINDS: SourceKind[] = ['media', 'playlist', 'image', 'camera', 'display', 'mjpeg', 'stream', 'phone'];
 
 /** Limitador de picos: umbral fijo, ratio alto y ataque rapido. */
 function applyLimiter(node: DynamicsCompressorNode, enabled: boolean) {
@@ -62,6 +70,10 @@ class StudioEngine {
 
   private ctx: CanvasRenderingContext2D | null = null;
   private handles = new Map<string, Handle>();
+  /** Última marca de «en uso» publicada por enlace de Atelier Phone. */
+  private phoneAttached = new Map<string, boolean>();
+  /** Enlaces de Atelier Phone que alguna fuente uso: el tally debe limpiarse al quitarlas. */
+  private phoneLinkHints = new Map<string, number>();
   private creating = new Set<string>();
   private failed = new Map<string, number>();
   private meters = new Map<string, number>();
@@ -280,7 +292,8 @@ class StudioEngine {
 
   /** Fuentes ocultas con decodificador de video no se cargan (ahorra CPU y RAM). */
   private wantsDecoding(source: Source): boolean {
-    const visual = ['media', 'playlist', 'image', 'camera', 'display', 'mjpeg', 'stream'];
+    if (phoneUnlinked(source)) return false;
+    const visual = ['media', 'playlist', 'image', 'camera', 'display', 'mjpeg', 'stream', 'phone'];
     return source.visible || !visual.includes(source.kind);
   }
 
@@ -301,6 +314,39 @@ class StudioEngine {
     }
     this.handles.delete(id);
     this.meters.delete(id);
+    if (handle.source.kind === 'phone' && handle.source.phoneLinkId) {
+      this.phoneLinkHints.set(handle.source.phoneLinkId, Date.now());
+      this.syncPhoneAttached(handle.source.phoneLinkId);
+    }
+  }
+
+  /** Informa al servicio si el enlace sigue en uso por alguna fuente viva. */
+  private syncPhoneAttached(linkId: string) {
+    const inUse = [...this.handles.values()].some(
+      (handle) => handle.source.kind === 'phone' && handle.source.phoneLinkId === linkId,
+    );
+    if (this.phoneAttached.get(linkId) === inUse) return;
+    this.phoneAttached.set(linkId, inUse);
+    phoneBridge.setAttached(linkId, inUse);
+  }
+
+  /**
+   * Enlaces de Atelier Phone que el renderer debe mantener como «sin PGM» en
+   * el tally, aunque la fuente ya no esté en la escena (por ejemplo al
+   * eliminar la fuente mientras el teléfono mostraba EN EL AIRE).
+   */
+  phoneTallyHints(): string[] {
+    const st = getState();
+    const inUse = new Set<string>();
+    for (const scene of st.scenes) {
+      for (const source of scene.sources) {
+        if (source.kind === 'phone' && source.phoneLinkId) inUse.add(source.phoneLinkId);
+      }
+    }
+    const at = Date.now();
+    return [...this.phoneLinkHints.entries()]
+      .filter(([linkId, last]) => !inUse.has(linkId) && at - last < 120_000)
+      .map(([linkId]) => linkId);
   }
 
   private sync() {
@@ -338,6 +384,7 @@ class StudioEngine {
       if (handle.video && source.kind === 'media') {
         handle.video.loop = source.loop;
       }
+      if (source.kind === 'phone') phoneBridge.setMuted(source.phoneLinkId || '', source.muted);
       if (handle.audioEl) handle.audioEl.loop = source.loop;
     }
 
@@ -566,9 +613,52 @@ class StudioEngine {
         return handle;
       }
 
+      case 'phone': {
+        const linkId = source.phoneLinkId || '';
+        if (!linkId) {
+          handle.error = 'Sin teléfono vinculado';
+          return handle;
+        }
+        // El stream lo mantiene el receptor del renderer; aqui solo se dibuja.
+        phoneBridge.ensureLink({ id: linkId } as never);
+        const stream = phoneBridge.stream(linkId);
+        if (!stream) {
+          handle.error = 'El teléfono todavía no entregó audio ni video';
+          return handle;
+        }
+        const video = document.createElement('video');
+        video.muted = true;
+        video.autoplay = true;
+        video.playsInline = true;
+        video.srcObject = stream;
+        await video.play().catch(() => {});
+        handle.video = video;
+        handle.stream = stream;
+        handle.destroy = () => {
+          video.pause();
+          video.srcObject = null;
+          handle.gain?.disconnect();
+        };
+        // Audio del telefono: entra al mezclador con fader y medidor como el resto.
+        if (stream.getAudioTracks().length) this.attachStreamAudio(handle, stream);
+        phoneBridge.setMuted(linkId, source.muted);
+        this.syncPhoneAttached(linkId);
+        return handle;
+      }
+
       default:
         return handle;
     }
+  }
+
+  /** Stream recibido de Atelier Phone (tambien se copia en la miniatura). */
+  phoneStream(linkId: string): MediaStream | null {
+    return phoneBridge.stream(linkId);
+  }
+
+  /** Ultimas metricas reales del receptor para un enlace. */
+  phoneMetrics(linkId: string) {
+    return linkId ? phoneBridge.metrics(linkId) : null;
   }
 
   /** Posicion de una lista de reproduccion, para la interfaz. */
@@ -640,7 +730,9 @@ class StudioEngine {
 
     const handle = this.handles.get(source.id);
     const element = handle?.video || handle?.image;
-    if (drawable(element)) {
+    if (source.kind === 'phone' && (!handle || !drawable(element))) {
+      this.drawPhonePlaceholder(ctx, source, dx, dy, dw, dh, handle?.error);
+    } else if (drawable(element)) {
       this.drawContained(ctx, element as HTMLVideoElement | HTMLImageElement, source.fit, dx, dy, dw, dh);
     } else {
       this.drawPlaceholder(ctx, source, dx, dy, dw, dh, handle?.error);
@@ -701,6 +793,51 @@ class StudioEngine {
     ctx.textBaseline = 'middle';
     const label = error ? `${source.name} · sin señal` : `${source.name} · en espera`;
     if (dw > 80) ctx.fillText(label, dx + dw / 2, dy + dh / 2, dw * 0.9);
+  }
+
+  /**
+   * Fuente de Atelier Phone sin imagen: se muestra el estado real del enlace
+   * (esperando, conectando, reconectando, sin teléfono), nunca una imagen falsa.
+   */
+  private drawPhonePlaceholder(
+    ctx: CanvasRenderingContext2D,
+    source: Source,
+    dx: number,
+    dy: number,
+    dw: number,
+    dh: number,
+    error?: string,
+  ) {
+    ctx.fillStyle = 'rgba(12, 18, 26, 0.94)';
+    ctx.fillRect(dx, dy, dw, dh);
+    ctx.save();
+    ctx.strokeStyle = error ? 'rgba(255, 92, 92, 0.55)' : 'rgba(61, 139, 255, 0.4)';
+    ctx.setLineDash([6, 6]);
+    ctx.lineWidth = 2;
+    ctx.strokeRect(dx + 1, dy + 1, dw - 2, dh - 2);
+    ctx.restore();
+    const link = getState().phone.links.find((item) => item.id === source.phoneLinkId);
+    const labels: Record<string, string> = {
+      esperando: 'esperando al teléfono',
+      conectando: 'conectando',
+      reconectado: 'reconectado',
+      reconectando: 'reconectando',
+      desconectado: 'desconectado',
+    };
+    const detail = source.phoneLinkId
+      ? link
+        ? labels[link.state] || link.state
+        : 'sin teléfono vinculado'
+      : 'vinculá un teléfono';
+    const size = Math.max(11, Math.min(22, dh * 0.085));
+    ctx.font = `600 ${size}px Inter, Segoe UI, Arial, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = error ? '#ff8b8b' : '#9fb0c3';
+    ctx.fillText(`${source.name} · Atelier Phone`, dx + dw / 2, dy + dh / 2 - size * 0.75, dw * 0.9);
+    ctx.fillStyle = '#6f8298';
+    ctx.font = `500 ${Math.max(10, size * 0.72)}px Inter, Segoe UI, Arial, sans-serif`;
+    ctx.fillText(detail.toUpperCase(), dx + dw / 2, dy + dh / 2 + size * 0.7, dw * 0.9);
   }
 
   private drawText(ctx: CanvasRenderingContext2D, source: Source, dx: number, dy: number, dw: number, dh: number) {

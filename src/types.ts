@@ -8,7 +8,8 @@ export type SourceKind =
   | 'color'
   | 'mjpeg'
   | 'stream'
-  | 'playlist';
+  | 'playlist'
+  | 'phone';
 
 export type TransitionType = 'cut' | 'fade' | 'slide' | 'wipe';
 
@@ -38,6 +39,8 @@ export interface Source {
   deviceId?: string;
   /** URL de una secuencia MJPEG (camaras IP). */
   url?: string;
+  /** Enlace de Atelier Phone (id de la sesion vinculada). */
+  phoneLinkId?: string;
   /** Formato de entrada para senales profesionales (RTSP, SRT, NDI...). */
   streamFormat?: 'auto' | 'rtsp' | 'srt' | 'http' | 'rtmp' | 'udp' | 'ndi' | 'decklink';
   /** Lista de archivos que se reproducen en secuencia (carpetas importadas). */
@@ -133,6 +136,31 @@ export interface StreamSettings {
   key: string;
 }
 
+export type PhoneStatus = 'off' | 'starting' | 'running' | 'error';
+
+/**
+ * Estado en vivo de Atelier Phone dentro del proyecto. Los enlaces y las
+ * metricas NO se persisten: se reconstruyen al iniciar el servicio.
+ */
+export interface PhoneState {
+  status: PhoneStatus;
+  enabled: boolean;
+  port: number | null;
+  secure: boolean;
+  signalUrl: string;
+  localUrls: string[];
+  publicSignalUrl: string;
+  appUrl: string;
+  turn: boolean;
+  warnings: string[];
+  links: PhoneLink[];
+  error: string | null;
+  /** Codigo vigente y QR que muestra el modal (no se guarda en disco). */
+  pairing: PhonePairing | null;
+  /** Ultima vez que el servicio entrego un snapshot. */
+  updatedAt: number;
+}
+
 export interface AppState {
   scenes: Scene[];
   activeSceneId: string;
@@ -147,6 +175,7 @@ export interface AppState {
   rundownRemaining: number;
   ads: AdSettings;
   adRuntime: AdRuntime;
+  phone: PhoneState;
 }
 
 export interface SystemInfo {
@@ -205,4 +234,141 @@ export interface LogEntry {
   kind: 'info' | 'ok' | 'warn' | 'error';
   text: string;
   at: number;
+}
+
+/* ---------------------------------------------------------------- */
+/* Atelier Phone                                                    */
+/* ---------------------------------------------------------------- */
+
+export type PhoneLinkState = 'esperando' | 'conectando' | 'conectado' | 'reconectando' | 'desconectado';
+
+export interface PhonePeer {
+  name: string;
+  platform: string;
+  app: string;
+}
+
+/** Metricas reales del receptor WebRTC (PC). Los valores ausentes no se inventan. */
+export interface PhoneMetrics {
+  at?: number;
+  fps?: number;
+  bitrateKbps?: number;
+  rttMs?: number;
+  jitterMs?: number;
+  lossPercent?: number;
+  packetsLost?: number;
+  framesDropped?: number;
+  freezeCount?: number;
+  freezeSeconds?: number;
+  width?: number;
+  height?: number;
+  audioLevel?: number;
+  codec?: string;
+}
+
+/** Metricas que reporta el telefono (lado emisor). */
+export interface PhoneSenderStats {
+  fps?: number;
+  bitrateKbps?: number;
+  rttMs?: number;
+  jitterMs?: number;
+  framesSent?: number;
+  framesDropped?: number;
+  packetsSent?: number;
+  lossPercent?: number;
+  width?: number;
+  height?: number;
+  batteryPercent?: number;
+  codec?: string;
+}
+
+export interface PhoneLink {
+  v: number;
+  id: string;
+  label: string;
+  state: PhoneLinkState;
+  stateSince: number;
+  detail: string;
+  ws: boolean;
+  everConnected: boolean;
+  attached: boolean;
+  pgm: { onAir: boolean; scene: string };
+  peer: PhonePeer | null;
+  metrics: PhoneMetrics | null;
+  phoneStats: PhoneSenderStats | null;
+  createdAt: number;
+  lastSeenAt: number;
+  revoked: boolean;
+  revokeReason: string;
+  graceRemainingMs: number;
+}
+
+export interface PhoneIceServerInfo {
+  urls: string;
+  turn: boolean;
+  hasCredential: boolean;
+}
+
+export interface PhoneInfo {
+  v: number;
+  enabled: boolean;
+  running: boolean;
+  phase: 'idle' | 'starting' | 'running' | 'error';
+  port: number | null;
+  secure: boolean;
+  startedAt: number;
+  publicSignalUrl: string;
+  appUrl: string;
+  signalUrl: string;
+  localUrls: string[];
+  pairing: { code: string; displayCode: string } | null;
+  links: PhoneLink[];
+  iceServers: PhoneIceServerInfo[];
+  turn: boolean;
+  warnings: string[];
+}
+
+export interface PhonePairing {
+  ok: boolean;
+  error?: string;
+  code: string;
+  displayCode: string;
+  label: string;
+  expiresAt: number;
+  expiresInSec: number;
+  ttlMs: number;
+  wsUrl: string;
+  localLink: string;
+  localUrls: string[];
+  appLink: string;
+  appUrl: string;
+  qrSvg: string;
+  qrTarget: string;
+  turn: boolean;
+  iceServers: RTCIceServer[];
+  warnings: string[];
+}
+
+export interface PhoneConfig {
+  version: number;
+  enabled: boolean;
+  publicSignalUrl: string;
+  appUrl: string;
+  port: number | null;
+  pairingTtlMinutes: number;
+  graceSeconds: number;
+  iceServers: RTCIceServer[];
+  turnUrls: string[];
+  turnSecret: string;
+  turnTtlSeconds: number;
+  turnUsername: string;
+  tlsCert: string;
+  tlsKey: string;
+  allowLocalProxy: boolean;
+  allowInsecureLocal: boolean;
+}
+
+export interface PhoneConfigView {
+  config: PhoneConfig;
+  info: PhoneInfo;
 }

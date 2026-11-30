@@ -4,6 +4,11 @@ import type {
   EncoderProbe,
   LogEntry,
   OutputSettings,
+  PhoneInfo,
+  PhoneLink,
+  PhoneMetrics,
+  PhonePairing,
+  PhoneState,
   RemoteInfo,
   RundownItem,
   ScanResult,
@@ -79,6 +84,47 @@ declare global {
       recording: {
         autoPath: (suggested?: string) => Promise<string>;
       };
+      phone: {
+        start: () => Promise<{ ok: boolean; info: PhoneInfo; error?: string }>;
+        stop: () => Promise<{ ok: boolean; info: PhoneInfo }>;
+        status: () => Promise<PhoneInfo>;
+        config: () => Promise<{ config: Record<string, unknown>; info: PhoneInfo }>;
+        setConfig: (patch: Record<string, unknown>) => Promise<{
+          ok: boolean;
+          error?: string;
+          config?: Record<string, unknown>;
+          info?: PhoneInfo;
+        }>;
+        createPairing: (options?: { label?: string }) => Promise<PhonePairing>;
+        cancelPairing: (code?: string) => Promise<{ ok: boolean }>;
+        revoke: (linkId: string) => Promise<{ ok: boolean }>;
+        forget: (linkId: string) => Promise<{ ok: boolean }>;
+        offer: (payload: {
+          linkId: string;
+          pcId: string;
+          sdp: string;
+          iceRestart?: boolean;
+        }) => Promise<{ ok: boolean }>;
+        candidate: (payload: { linkId: string; pcId: string; candidate: RTCIceCandidateInit }) => void;
+        setState: (payload: { linkId: string; state: PhoneLink['state']; detail?: string }) => void;
+        setAttached: (payload: { linkId: string; attached: boolean }) => void;
+        setMetrics: (payload: { linkId: string; metrics: PhoneMetrics }) => void;
+        setTally: (payload: { entries: { linkId: string; onAir: boolean; scene?: string }[] }) => void;
+        onPeer: (
+          handler: (
+            link: PhoneLink,
+            greeting: { iceServers: RTCIceServer[]; secure: boolean; resumed?: boolean },
+          ) => void,
+        ) => () => void;
+        onAnswer: (handler: (payload: { linkId: string; pcId: string; sdp: string }) => void) => () => void;
+        onCandidate: (
+          handler: (payload: { linkId: string; pcId: string; candidate: RTCIceCandidateInit }) => void,
+        ) => () => void;
+        onRestart: (handler: (payload: { linkId: string; pcId?: string; reason: string }) => void) => () => void;
+        onClosed: (handler: (payload: { linkId: string; reason: string }) => void) => () => void;
+        onLink: (handler: (link: PhoneLink) => void) => () => void;
+        onLinks: (handler: (links: PhoneLink[]) => void) => () => void;
+      };
       system: {
         info: () => Promise<SystemInfo>;
         stats: () => Promise<SystemStats>;
@@ -99,6 +145,11 @@ export type {
   EncoderProbe,
   LogEntry,
   OutputSettings,
+  PhoneInfo,
+  PhoneLink,
+  PhoneMetrics,
+  PhonePairing,
+  PhoneState,
   RemoteInfo,
   RundownItem,
   Scene,

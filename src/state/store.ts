@@ -4,11 +4,32 @@ import type {
   AppState,
   LogEntry,
   OutputSettings,
+  PhoneLink,
+  PhonePairing,
+  PhoneState,
   RundownItem,
   Scene,
   Source,
   SourceKind,
 } from '../types';
+
+/** Atelier Phone sin servicio: no se abre ningún puerto al iniciar la app. */
+export const INITIAL_PHONE_STATE: PhoneState = {
+  status: 'off',
+  enabled: false,
+  port: null,
+  secure: false,
+  signalUrl: '',
+  localUrls: [],
+  publicSignalUrl: '',
+  appUrl: '',
+  turn: false,
+  warnings: [],
+  links: [],
+  error: null,
+  pairing: null,
+  updatedAt: 0,
+};
 
 export const uid = () => Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-3);
 
@@ -101,6 +122,8 @@ export function kindLabel(kind: SourceKind): string {
       return 'Señal de red';
     case 'playlist':
       return 'Lista';
+    case 'phone':
+      return 'Atelier Phone';
     default:
       return 'Fuente';
   }
@@ -214,6 +237,7 @@ export function defaultState(): AppState {
       showBug: true,
     },
     adRuntime: { active: false, current: '', index: 0, total: 0, remainingSec: 0, nextInSec: 0, breaks: 0 },
+    phone: INITIAL_PHONE_STATE,
   };
 }
 
@@ -298,6 +322,7 @@ export function initState(loaded: Partial<AppState> | null, system?: { cpuCount:
         files: Array.isArray(loaded.ads?.files) ? loaded.ads!.files : [],
       },
       adRuntime: defaultState().adRuntime,
+      phone: INITIAL_PHONE_STATE,
     };
   } else if (system) {
     const lowEnd = system.cpuCount <= 2 || system.memGB <= 4;
@@ -515,6 +540,46 @@ export function setRundownIndex(index: number) {
 
 export function setAds(patch: Partial<AdSettings>) {
   setState({ ads: { ...state.ads, ...patch } });
+}
+
+/* ---------------------------------------------------------------- */
+/* atelier phone                                                     */
+/* ---------------------------------------------------------------- */
+
+export const PHONE_STATE_LABEL: Record<PhoneLink['state'], string> = {
+  esperando: 'En espera',
+  conectando: 'Conectando',
+  conectado: 'Conectado',
+  reconectando: 'Reconectando',
+  desconectado: 'Desconectado',
+};
+
+/** Fusiona el estado del servicio sin pisar los enlaces locales ni el QR. */
+export function setPhoneStatus(patch: Partial<PhoneState>) {
+  setState({ phone: { ...state.phone, ...patch, updatedAt: Date.now() } });
+}
+
+export function setPhoneLinks(links: PhoneLink[]) {
+  const current = state.phone.links;
+  const same =
+    current.length === links.length &&
+    links.every((link) => {
+      const before = current.find((item) => item.id === link.id);
+      return !!before && before.state === link.state && before.pgm.onAir === link.pgm.onAir;
+    });
+  setState({ phone: { ...state.phone, links, updatedAt: Date.now() } });
+  if (same) return;
+  for (const link of links) {
+    const before = current.find((item) => item.id === link.id);
+    if (before && before.state !== link.state) {
+      addLog(link.state === 'conectado' ? 'ok' : link.state === 'desconectado' ? 'warn' : 'info',
+        `${link.label}: ${PHONE_STATE_LABEL[link.state] || link.state}${link.detail ? ` · ${link.detail}` : ''}`);
+    }
+  }
+}
+
+export function setPhonePairing(pairing: PhonePairing | null) {
+  setState({ phone: { ...state.phone, pairing } });
 }
 
 /** Estado de la tanda: cambia cada segundo, no se persiste en disco. */

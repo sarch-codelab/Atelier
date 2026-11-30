@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { addLog, addSource, addSources, createSource } from '../state/store';
+import { addLog, addSource, addSources, createSource, setPhoneLinks, setPhonePairing, setPhoneStatus } from '../state/store';
 import { useStore } from '../state/useStore';
-import type { DesktopSource, EncoderProbe, ScanResult, Source, SourceKind } from '../types';
+import type { DesktopSource, EncoderProbe, PhoneInfo, PhonePairing, ScanResult, Source, SourceKind } from '../types';
 
 type Kinds = SourceKind | 'folder';
 
@@ -16,6 +16,7 @@ const KINDS: { kind: Kinds; label: string; hint: string }[] = [
   { kind: 'color', label: 'Color sólido', hint: 'Fondos y cortinas' },
   { kind: 'mjpeg', label: 'Secuencia IP (MJPEG)', hint: 'Cámaras IP por HTTP' },
   { kind: 'stream', label: 'Señal profesional', hint: 'RTSP, SRT, RTMP, HLS, NDI o SDI' },
+  { kind: 'phone', label: 'Atelier Phone', hint: 'Cámara y micrófono desde un teléfono por WebRTC' },
 ];
 
 const baseName = (path: string) => path.split(/[\\/]/).pop() || path;
@@ -37,6 +38,11 @@ export function AddSourceModal({ onClose }: { onClose: () => void }) {
   const [mode, setMode] = useState<'playlist' | 'separate'>('playlist');
   const [probe, setProbe] = useState<EncoderProbe | null>(null);
   const [streamFormat, setStreamFormat] = useState<NonNullable<Source['streamFormat']>>('auto');
+  const [phone, setPhone] = useState<PhoneInfo | null>(null);
+  const [pairing, setPairing] = useState<PhonePairing | null>(null);
+  const [phoneSeconds, setPhoneSeconds] = useState(0);
+  const [phoneLabel, setPhoneLabel] = useState('');
+  const [phoneBusy, setPhoneBusy] = useState(false);
 
   useEffect(() => {
     navigator.mediaDevices
@@ -52,6 +58,30 @@ export function AddSourceModal({ onClose }: { onClose: () => void }) {
       .then(setProbe)
       .catch(() => setProbe(null));
   }, [kind]);
+
+  useEffect(() => {
+    if (kind !== 'phone') return;
+    void refreshPhone().then(setPhone);
+  }, [kind]);
+
+  useEffect(() => {
+    if (kind !== 'phone' || !phone?.running) return;
+    const timer = window.setInterval(() => {
+      void refreshPhone().then(setPhone);
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [kind, phone?.running]);
+
+  useEffect(() => {
+    if (!pairing) {
+      setPhoneSeconds(0);
+      return;
+    }
+    const tick = () => setPhoneSeconds(Math.max(0, Math.round((pairing.expiresAt - Date.now()) / 1000)));
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [pairing]);
 
   useEffect(() => {
     if (kind !== 'display') return;
@@ -86,6 +116,46 @@ export function AddSourceModal({ onClose }: { onClose: () => void }) {
     if (selected === 'color') finish(createSource('color', { color: '#0b1622' }));
     if (selected === 'media' || selected === 'image' || selected === 'audio') await pickFile(selected);
     if (selected === 'folder') await pickFolder();
+  };
+
+  const refreshPhone = async (): Promise<PhoneInfo | null> => {
+    if (!window.atelier?.phone) return null;
+    const info = await window.atelier.phone.status();
+    setPhoneStatus({
+      status: info.running ? 'running' : info.phase === 'error' ? 'error' : 'off',
+      enabled: info.enabled,
+      port: info.port,
+      secure: info.secure,
+      signalUrl: info.signalUrl,
+      localUrls: info.localUrls,
+      publicSignalUrl: info.publicSignalUrl,
+      appUrl: info.appUrl,
+      turn: info.turn,
+      warnings: info.warnings,
+      links: info.links,
+    });
+    return info;
+  };
+
+  const startPhone = async () => {
+    setLoading(true);
+    try {
+      const started = await window.atelier.phone.start();
+      if (!started.ok) {
+        addLog('error', started.error || 'Atelier Phone no pudo iniciar');
+        return;
+      }
+      await refreshPhone();
+      const pairing = await window.atelier.phone.createPairing({ label: phoneLabel.trim() });
+      if (pairing.ok === false) {
+        addLog('error', (pairing as unknown as { error?: string }).error || 'No se pudo generar el código');
+        return;
+      }
+      setPairing(pairing);
+      for (const warning of pairing.warnings || []) addLog('warn', warning);
+    } finally {
+      setLoading(false);
+    }
   };
 
   const pickFolder = async () => {
@@ -249,6 +319,115 @@ export function AddSourceModal({ onClose }: { onClose: () => void }) {
             </div>
           )}
 
+          {kind === 'phone' && (
+            <div className="form-stack">
+              {!phone || !phone.running ? (
+                <>
+                  <p className="hint">
+                    Atelier Phone recibe la cámara y el micrófono de un teléfono por WebRTC. Al activarlo, ATELIER abre
+                    únicamente el servidor de señalización de esta función: no expone el control remoto ni otras APIs.
+                  </p>
+                  <div className="row-actions">
+                    <button className="btn btn-primary" onClick={startPhone} disabled={loading}>
+                      {loading ? 'Activando…' : 'Activar Atelier Phone'}
+                    </button>
+                    <button className="btn btn-ghost" onClick={() => setKind(null)}>
+                      Volver
+                    </button>
+                  </div>
+                  {phone?.phase === 'error' && <p className="hint warn">No se pudo iniciar el servicio. Revisá Ajustes → Atelier Phone.</p>}
+                </>
+              ) : (
+                <>
+                  <div className="row-actions">
+                    <button className="btn btn-small btn-primary" onClick={startPhone} disabled={phoneBusy}>
+                      {pairing ? 'Generar otro código' : 'Generar código y QR'}
+                    </button>
+                    {pairing && (
+                      <button className="btn btn-small btn-ghost" onClick={() => setPairing(null)}>
+                        Ocultar QR
+                      </button>
+                    )}
+                  </div>
+                  <label className="field">
+                    <span>Nombre del teléfono</span>
+                    <input
+                      type="text"
+                      placeholder="Reportero calle"
+                      maxLength={60}
+                      value={phoneLabel}
+                      onChange={(event) => setPhoneLabel(event.target.value)}
+                    />
+                  </label>
+                  {pairing && (
+                    <div className="phone-pair">
+                      <div className="phone-qr" dangerouslySetInnerHTML={{ __html: pairing.qrSvg }} />
+                      <div className="phone-pair-info">
+                        <span className="micro-label">Código</span>
+                        <code className="phone-code">{pairing.displayCode}</code>
+                        {pairing.localLink && <code className="diag-path">{pairing.localLink}</code>}
+                        <p className="hint">
+                          Escaneá el QR o abrí la dirección en el teléfono. El código es de un solo uso y vence en{' '}
+                          {phoneSeconds > 0 ? `${Math.floor(phoneSeconds / 60)}:${String(phoneSeconds % 60).padStart(2, '0')}` : 'vencido'}.
+                        </p>
+                        {phone.localUrls.length > 0 && pairing.localLink && (
+                          <p className="hint">
+                            En esta PC podés probar sin teléfono abriendo el enlace local. En el celular hace falta HTTPS
+                            (certificado o servicio público WSS) para que el navegador permita cámara y micrófono.
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                  <div className="section-head">
+                    <h3>Teléfonos vinculados</h3>
+                  </div>
+                  {phone.links.length === 0 && <p className="empty">Ninguno todavía. Generá un código y escanealo.</p>}
+                  {phone.links.map((link) => (
+                    <button
+                      key={link.id}
+                      className="pick-item"
+                      onClick={() => {
+                        addSource(
+                          state.activeSceneId,
+                          createSource('phone', { name: `Phone · ${link.label}`, phoneLinkId: link.id, fit: 'contain' }),
+                        );
+                        onClose();
+                      }}
+                    >
+                      <strong>
+                        {link.label} · {link.state}
+                      </strong>
+                      <span>
+                        {link.peer?.name || 'Teléfono'}
+                        {link.metrics?.rttMs != null ? ` · ${Math.round(link.metrics.rttMs)} ms` : ''}
+                        {link.metrics?.fps != null ? ` · ${link.metrics.fps.toFixed(0)} fps` : ''}
+                      </span>
+                    </button>
+                  ))}
+                  <div className="row-actions">
+                    <button
+                      className="btn btn-ghost"
+                      onClick={async () => {
+                        setPhoneBusy(true);
+                        await window.atelier.phone.stop();
+                        await refreshPhone();
+                        setPairing(null);
+                        setPhoneBusy(false);
+                      }}
+                      disabled={phoneBusy}
+                    >
+                      Apagar servicio
+                    </button>
+                    <button className="btn btn-ghost" onClick={() => setKind(null)}>
+                      Volver
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
           {kind === 'mjpeg' && (
             <div className="form-stack">
               <label className="field">
@@ -340,7 +519,7 @@ export function AddSourceModal({ onClose }: { onClose: () => void }) {
             </div>
           )}
 
-          {kind && kind !== 'camera' && kind !== 'display' && kind !== 'mjpeg' && kind !== 'stream' && kind !== 'folder' && (
+          {kind && kind !== 'camera' && kind !== 'display' && kind !== 'mjpeg' && kind !== 'stream' && kind !== 'phone' && kind !== 'folder' && (
             <div className="row-actions">
               <button className="btn btn-small" onClick={() => pickFile(kind as SourceKind)}>
                 Elegir archivo…

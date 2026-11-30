@@ -1,14 +1,16 @@
 import { useEffect, useState } from 'react';
 import { engine } from '../engine/engine';
-import { PROFILES, applyProfile, resetProject, setOutput } from '../state/store';
+import { PROFILES, applyProfile, resetProject, setOutput, setPhoneLinks, setPhonePairing, setPhoneStatus } from '../state/store';
 import { useStore } from '../state/useStore';
-import type { EncoderProbe, OutputSettings, RemoteInfo, SystemInfo } from '../types';
+import type { EncoderProbe, OutputSettings, PhoneInfo, RemoteInfo, SystemInfo } from '../types';
+import { PhonePanel } from './PhonePanel';
 
 export function SettingsModal({ onClose }: { onClose: () => void }) {
   const state = useStore();
   const [probe, setProbe] = useState<EncoderProbe | null>(null);
   const [info, setInfo] = useState<SystemInfo | null>(null);
   const [remote, setRemote] = useState<RemoteInfo | null>(null);
+  const [phone, setPhone] = useState<PhoneInfo | null>(null);
   const live = engine.recording || engine.streaming;
 
   useEffect(() => {
@@ -19,7 +21,40 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
       ?.info()
       .then(setRemote)
       .catch(() => setRemote(null));
+    window.atelier.phone
+      ?.status()
+      .then((info) => {
+        setPhone(info);
+        setPhoneStatus({
+          status: info.running ? 'running' : info.phase === 'error' ? 'error' : 'off',
+          enabled: info.enabled,
+          port: info.port,
+          secure: info.secure,
+          signalUrl: info.signalUrl,
+          localUrls: info.localUrls,
+          publicSignalUrl: info.publicSignalUrl,
+          appUrl: info.appUrl,
+          turn: info.turn,
+          warnings: info.warnings,
+          links: info.links,
+        });
+      })
+      .catch(() => setPhone(null));
   }, []);
+
+  useEffect(() => {
+    if (state.phone.status !== 'running') return;
+    const timer = window.setInterval(() => {
+      void window.atelier.phone
+        ?.status()
+        .then((info) => {
+          setPhone(info);
+          setPhoneLinks(info.links);
+        })
+        .catch(() => {});
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [state.phone.status]);
 
   const toggleRemote = async () => {
     if (!window.atelier?.remote) return;
@@ -202,6 +237,11 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
               />
               <span>Recodificar siempre (bitrate constante, más CPU/GPU)</span>
             </label>
+          </section>
+
+          <section>
+            <h3>Atelier Phone</h3>
+            <PhonePanel />
           </section>
 
           <section>

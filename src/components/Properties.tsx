@@ -1,8 +1,67 @@
 import { useEffect, useState } from 'react';
 import { engine } from '../engine/engine';
-import { duplicateSource, removeSource, updateSource, updateTransform } from '../state/store';
+import { PHONE_STATE_LABEL, duplicateSource, removeSource, updateSource, updateTransform } from '../state/store';
 import { useStore } from '../state/useStore';
-import type { Source } from '../types';
+import type { PhoneLink, PhoneMetrics, Source } from '../types';
+
+function MetricRow({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="diag-row">
+      <span>{label}</span>
+      <strong className="mono">{value}</strong>
+    </div>
+  );
+}
+
+const fmt = (value: number | undefined, suffix = '', decimals = 0) =>
+  typeof value === 'number' && Number.isFinite(value) ? `${value.toFixed(decimals)}${suffix}` : '—';
+
+function PhoneSourcePanel({ source, links }: { source: Source; links: PhoneLink[] }) {
+  const link = links.find((item) => item.id === source.phoneLinkId) || null;
+  const metrics: PhoneMetrics | null = link?.metrics || engine.phoneMetrics(source.phoneLinkId || '');
+  return (
+    <>
+      <div className="section-head">
+        <h3>Atelier Phone</h3>
+        <span className={`phone-pill ${link?.state || 'desconectado'}`}>
+          {link ? PHONE_STATE_LABEL[link.state] || link.state : 'Sin teléfono'}
+        </span>
+      </div>
+      {!source.phoneLinkId && (
+        <p className="hint">
+          Esta fuente está esperando un teléfono. Vinculá uno desde <strong>+ Fuente → Atelier Phone</strong> o desde
+          Ajustes → Atelier Phone.
+        </p>
+      )}
+      {link && (
+        <>
+          <p className="hint">
+            {link.label}
+            {link.peer?.name ? ` · ${link.peer.name}` : ''}
+            {link.detail ? ` · ${link.detail}` : ''}
+          </p>
+          <div className="diag">
+            <MetricRow label="Latencia (RTT)" value={fmt(metrics?.rttMs, ' ms')} />
+            <MetricRow label="FPS recibidos" value={fmt(metrics?.fps, '', 1)} />
+            <MetricRow label="Bitrate" value={fmt(metrics?.bitrateKbps, ' kbps')} />
+            <MetricRow label="Pérdida de paquetes" value={fmt(metrics?.lossPercent, ' %', 2)} />
+            <MetricRow label="Cuadros descartados" value={fmt(metrics?.framesDropped)} />
+            <MetricRow label="Jitter" value={fmt(metrics?.jitterMs, ' ms', 1)} />
+            <MetricRow
+              label="Resolución"
+              value={metrics?.width && metrics?.height ? `${metrics.width}×${metrics.height}` : '—'}
+            />
+            <MetricRow label="Códec" value={metrics?.codec || '—'} />
+          </div>
+          <p className="hint">
+            Son métricas del receptor en esta PC (getStats de WebRTC). Si el teléfono no reporta un valor, se muestra
+            «—»: ATELIER no estima ni inventa números.
+          </p>
+        </>
+      )}
+    </>
+  );
+}
 
 const baseName = (path: string) => path.split(/[\\/]/).pop() || path;
 
@@ -81,7 +140,7 @@ export function Properties() {
   const set = (patch: Partial<Source>) => updateSource(scene.id, source.id, patch);
   const setT = (patch: Partial<Source['transform']>) => updateTransform(scene.id, source.id, patch);
   const hasFile = ['media', 'audio', 'image'].includes(source.kind);
-  const hasFit = ['camera', 'display', 'media', 'image', 'mjpeg', 'stream', 'playlist'].includes(source.kind);
+  const hasFit = ['camera', 'display', 'media', 'image', 'mjpeg', 'stream', 'playlist', 'phone'].includes(source.kind);
   const playlistPos = source.kind === 'playlist' ? engine.playlistState(source.id) : null;
   const playlistFiles = source.playlist || [];
 
@@ -129,6 +188,8 @@ export function Properties() {
           </select>
         </label>
       )}
+
+      {source.kind === 'phone' && <PhoneSourcePanel source={source} links={state.phone.links} />}
 
       {source.kind === 'mjpeg' && (
         <label className="field">
