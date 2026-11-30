@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react';
+
+import { isAlto, nivelTag } from '../engine/metering';
 import { engine } from '../engine/engine';
 import { setOutput, updateSource } from '../state/store';
 import { useStore } from '../state/useStore';
@@ -6,22 +8,63 @@ import { useStore } from '../state/useStore';
 /**
  * Medidor de nivel.
  *
- * El color **no es el único indicador**: quien no distinga verde de ámbar de
- * rojo (o mire una pantalla con poca saturación) tiene que poder saber si está
- * saturando. Por eso, cuando el nivel pasa los umbrales, aparece una marca de
- * texto `HOT`/`CLIP` al lado. El `title` y el `role` lo dicen también para un
- * lector de pantalla.
+ * ## Qué significa cada marca (y qué no)
+ *
+ * El nivel que llega acá es el **pico instantáneo del dominio temporal**, en
+ * escala 0–1: `peak = max|sample|`. Es una medida relativa y **sin calibrar**,
+ * no dBFS. Por eso las marcas dicen lo que son:
+ *
+ *  - `ALTO` (por encima del 70 % de la escala): el canal está entregando mucha
+ *    señal **para esta escala**. Es una advertencia de mezcla, no de calidad.
+ *  - `CLIP` (por encima del 92 %): **no** es saturación: nada en la cadena
+ *    recorta. Es solo el borde de la escala visual. Antes decía `CLIP`, y eso
+ *    era engañoso: un operador podía creer que el audio se estaba distorsionando
+ *    cuando no ocurría nada.
+ *
+ * El medidor se toma **después del fader** (el nodo `AnalyserNode` va después
+ * del `GainNode`), así que refleja lo que sale hacia el master: bajar el fader
+ * lo baja. Pero como `getByteTimeDomainData` cuantiza a 8 bits y el pico **no
+ * se suaviza con el tiempo**, un corte breve puede no verse en un cuadro de
+ * 110 ms: **la ausencia de marca no garantiza ausencia de pico**.
+ *
+ * ## Lo único que sí demuestra saturación
+ *
+ * `SAT` se muestra cuando el master **entregó una muestra con magnitud
+ * exactamente 1.0** (o más, si alguna vez la hubiera). Eso sí es recorte real:
+ * el valor no puede representar nada mayor. Se enciende y queda encendido
+ * (enganchado) hasta que el operador lo limpia, porque un pico de 2 ms es
+ * justo lo que no se ve mirando el medidor.
  */
-function Meter({ level }: { level: number }) {
+function Meter({ level, saturated, onClear }: { level: number; saturated: boolean; onClear?: () => void }) {
   const percent = Math.min(100, Math.round(level * 140));
-  const state = percent > 92 ? 'clip' : percent > 70 ? 'hot' : 'ok';
-  const marca = state === 'clip' ? 'CLIP' : state === 'hot' ? 'HOT' : '';
+  const alto = isAlto(percent);
+  const tag = nivelTag(percent);
   return (
     <span className="meter-wrap">
-      <span className="meter" role="meter" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100} aria-label={`Nivel ${percent}%`}>
-        <span className={`meter-fill ${state === 'clip' ? 'is-clip' : state === 'hot' ? 'is-hot' : ''}`} style={{ width: `${percent}%` }} />
+      <span
+        className="meter"
+        role="meter"
+        aria-valuenow={percent}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-label={`Nivel ${percent}%${alto ? ', alto' : ''}${saturated ? ', saturación' : ''}`}
+      >
+        {/* El color de la barra sigue al nivel **actual**. El aviso SAT es un
+            latch aparte: si pintara la barra de rojo con un nivel bajo, el
+            medidor mentiría al revés. */}
+        <span className={`meter-fill ${alto ? 'is-alto' : ''}`} style={{ width: `${percent}%` }} />
       </span>
-      {marca && <em className={`meter-tag is-${state}`}>{marca}</em>}
+      {tag && <em className="meter-tag is-alto">{tag}</em>}
+      {saturated && (
+        <button
+          type="button"
+          className="meter-tag is-sat"
+          onClick={onClear}
+          title="El master saturó. Click para limpiar el indicador."
+        >
+          SAT
+        </button>
+      )}
     </span>
   );
 }
@@ -86,7 +129,9 @@ export function Mixer() {
                   onChange={(event) => updateSource(scene.id, source.id, { volume: Number(event.target.value) })}
                 />
                 <span className="mono">{Math.round(source.volume * 100)}</span>
-                <Meter level={level} />
+                {/* Los canales no demuestran saturación por sí solos: su
+                    analizador es de bytes y el recorte ocurre en el master. */}
+                <Meter level={level} saturated={false} />
               </div>
             </div>
           );
@@ -98,12 +143,20 @@ export function Mixer() {
           <span className="mono">{Math.round(engine.getMasterMeter() * 100)}</span>
         </div>
         <div className="fader-row">
-          <Meter level={engine.getMasterMeter()} />
+          {/* Solo el master demuestra saturación: es el punto donde la muestra
+              sale hacia grabación y emisión. */}
+          <Meter
+            level={engine.getMasterMeter()}
+            saturated={engine.hasMasterSaturated()}
+            onClear={() => engine.clearMasterSaturation()}
+          />
         </div>
       </div>
 
       <p className="hint">
-        El master alimenta la grabación y la transmisión. El monitoreo solo afecta a tus parlantes.
+        <strong>ALTO</strong> es una advertencia de mezcla (mucha señal en la escala, que no está calibrada en
+        dBFS). <strong>SAT</strong> es lo único que demuestra recorte real: el master entregó una muestra al
+        límite. Queda encendido hasta que lo limpies, para que no se pierda un pico breve.
       </p>
     </div>
   );

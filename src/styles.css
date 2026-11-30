@@ -57,6 +57,18 @@
   --meter-hot: #ffc247;
   --meter-clip: #ff5c5c;
 
+  /* --- foco de teclado --- */
+  /*
+   * Un solo anillo para todo lo enfocable. Antes **no existía**: los botones no
+   * tenían `:focus`, y `input:focus` daba un cambio de borde tan suave que se
+   * perdía sobre superficies oscuras. Un operador con teclado no podía saber
+   * dónde estaba. El anillo usa `--focus-ring` (14.7:1 sobre el fondo) más un
+   * halo oscuro, para que se lea igual sobre panel, sobre botón primario lima y
+   * sobre un bloque de estado rojo.
+   */
+  --focus-ring: #eaffb8;
+  --focus-halo: rgba(10, 16, 8, 0.9);
+
   /* --- detalles --- */
   --radius: 8px;
   --shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
@@ -73,6 +85,26 @@ body,
 #root {
   height: 100%;
   margin: 0;
+}
+
+/*
+ * Foco visible.
+ *
+ * `:focus-visible` y no `:focus`: con ratón no queremos el anillo, con teclado
+ * sí. El halo oscuro de 2px alrededor garantiza contraste sobre cualquier
+ * superficie, incluido el botón lima (donde un anillo lima se perdería).
+ */
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px var(--focus-halo);
+  border-radius: 4px;
+}
+/* En el lienzo y en el viewport no tiene sentido un anillo de 4px. */
+.app:focus-visible,
+.workspace:focus-visible {
+  outline-offset: -3px;
+  box-shadow: none;
 }
 
 body {
@@ -459,11 +491,10 @@ select {
   transition: border-color 0.12s, box-shadow 0.12s;
   min-width: 0;
 }
-input:focus,
-select:focus,
-textarea:focus {
-  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 12%, transparent);
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  border-color: var(--focus-ring);
 }
 .select {
   height: 30px;
@@ -1103,14 +1134,20 @@ input[type='color'] {
   border-radius: 3px;
   flex: 0 0 auto;
 }
-.meter-tag.is-hot {
+.meter-tag.is-alto {
   color: var(--warn);
   background: color-mix(in srgb, var(--warn) 14%, transparent);
 }
-.meter-tag.is-clip {
+.meter-tag.is-sat {
   color: var(--error);
   background: var(--error-soft);
-  animation: blink 1s steps(2, start) infinite;
+  border: 1px solid color-mix(in srgb, var(--error) 45%, transparent);
+  font-family: inherit;
+  cursor: pointer;
+  animation: blink 1.2s steps(2, start) infinite;
+}
+.meter-tag.is-sat:hover {
+  background: color-mix(in srgb, var(--error) 22%, transparent);
 }
 .meter {
   height: 7px;
@@ -1127,10 +1164,11 @@ input[type='color'] {
   background: linear-gradient(90deg, color-mix(in srgb, var(--meter-ok) 70%, black), var(--meter-ok));
   transition: width 0.08s linear;
 }
-.meter-fill.is-hot {
+.meter-fill.is-alto {
   background: linear-gradient(90deg, color-mix(in srgb, var(--meter-hot) 70%, black), var(--meter-hot));
 }
-.meter-fill.is-clip {
+/* Nunca se usa para "nivel": solo el detector de saturación real del master. */
+.meter-fill.is-sat {
   background: linear-gradient(90deg, color-mix(in srgb, var(--meter-clip) 75%, black), var(--meter-clip));
 }
 

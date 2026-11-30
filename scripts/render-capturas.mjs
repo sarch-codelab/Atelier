@@ -78,6 +78,8 @@ const C = {
   warn: color(tokens.warn),
   pvw: color(tokens.pvw),
   error: color(tokens.error),
+  focusRing: color(tokens['focus-ring']),
+  focusHalo: tokens['focus-halo'],
 };
 
 const fontRegular = fs.readFileSync('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf');
@@ -392,3 +394,214 @@ fs.mkdirSync('/tmp/caps', { recursive: true });
 await shoot(studio(), '/tmp/caps/studio-produccion.png');
 await shoot(tokensSheet(), '/tmp/caps/studio-tokens.png');
 console.log('tokens leídos del CSS:', Object.keys(C).length);
+
+/* ================================================================== */
+/* Pantalla 3: mezclador en detalle (y la pregunta del CLIP)          */
+/* ================================================================== */
+
+function meterReal(pct, opts = {}) {
+  const { alto = false, sat = false, focus = false } = opts;
+  const fill = sat ? C.error : alto ? C.warn : C.ok;
+  return h('div', {
+    display: 'flex', alignItems: 'center', gap: 6, flex: 1,
+    ...(focus ? { outline: `2px solid ${C.focusRing}`, outlineOffset: 2 } : {}),
+  }, [
+    h('div', { flex: 1, height: 8, background: '#0a0f0c', border: `1px solid ${C.lineSoft}`, borderRadius: 3 }, [
+      h('div', { width: `${pct}%`, height: '100%', background: fill, borderRadius: 2 }, []),
+    ]),
+    alto ? txt('ALTO', { fontSize: 9, fontWeight: 700, color: C.warn, background: rgba(C.warn, 0.14), padding: '2px 4px', borderRadius: 3 }) : txt('', {}),
+    sat ? txt('SAT', { fontSize: 9, fontWeight: 700, color: C.error, background: rgba(C.error, 0.12), border: `1px solid ${rgba(C.error, 0.45)}`, padding: '2px 4px', borderRadius: 3 }) : txt('', {}),
+  ]);
+}
+
+function mixerSheet() {
+  const filas = [
+    ['Cámara principal', 62, { alto: false }],
+    ['Pantalla', 21, { alto: false }],
+    ['Teléfono · Ana', 78, { alto: true }],
+    ['Música', 40, { alto: false, muted: true }],
+    ['Micrófono de ambiente con un nombre bastante largo', 96, { alto: true, sat: true }],
+  ];
+  return h('div', { width: 1180, height: 740, boxSizing: 'border-box', display: 'flex', flexDirection: 'column', background: C.bg, color: C.text, fontFamily: 'UI', padding: 20, gap: 12 }, [
+    txt('Mezclador — el medidor no miente', { fontSize: 18, fontWeight: 700 }),
+    txt('ALTO es advertencia de mezcla; SAT es lo único que demuestra recorte real', { fontSize: 11.5, color: C.muted }),
+    h('div', { display: 'flex', flexDirection: 'column', gap: 2, background: C.panel, border: `1px solid ${C.line}`, borderRadius: 8, padding: 12 }, [
+      h('div', { display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 6 }, [
+        micro('MEZCLADOR'), txt('4 canales + master', { fontSize: 9, color: C.faint }),
+      ]),
+      ...filas.map(([nombre, pct, opts]) => h('div', { display: 'flex', flexDirection: 'column', gap: 5, padding: '8px 0', borderBottom: `1px solid ${C.lineSoft}` }, [
+        h('div', { display: 'flex', justifyContent: 'space-between', alignItems: 'center' }, [
+          // Texto largo: se corta con puntos suspensivos, no empuja el medidor
+          txt(nombre, { fontSize: 11, color: C.text, flex: 1, overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' }),
+          txt(opts.muted ? 'MUDO' : '♪', { fontSize: 9, fontWeight: 700, color: opts.muted ? C.warn : C.ok, marginLeft: 8 }),
+        ]),
+        h('div', { display: 'flex', alignItems: 'center', gap: 8 }, [
+          h('div', { width: 60, height: 4, background: C.lineSoft, borderRadius: 2 }, [
+            h('div', { width: '66%', height: '100%', background: C.pvw, borderRadius: 2 }, []),
+          ]),
+          txt(String(pct), { fontSize: 9.5, color: C.muted, width: 16 }),
+          meterReal(pct, opts),
+        ]),
+      ])),
+      h('div', { display: 'flex', flexDirection: 'column', gap: 5, paddingTop: 8 }, [
+        h('div', { display: 'flex', justifyContent: 'space-between' }, [
+          txt('MASTER · salida', { fontSize: 11, fontWeight: 700, color: C.text }),
+          txt('97', { fontSize: 11, color: C.muted }),
+        ]),
+        meterReal(97, { alto: true, sat: true, focus: true }),
+        txt('anillo de foco visible sobre el medidor', { fontSize: 9, color: C.faint }),
+      ]),
+    ]),
+    h('div', { display: 'flex', flexDirection: 'column', gap: 6, background: C.panel2, border: `1px solid ${C.line}`, borderRadius: 7, padding: 11 }, [
+      micro('QUÉ SIGNIFICA'),
+      h('div', { display: 'flex', gap: 26 }, [
+        h('div', { display: 'flex', flexDirection: 'column', gap: 3, flex: 1 }, [
+          txt('ALTO', { fontSize: 9.5, fontWeight: 700, color: C.warn }),
+          txt('La señal pasa el 70 % de la escala visual. La escala no está calibrada en dBFS: avisa de mezcla, no de calidad.', { fontSize: 9.5, color: C.muted }),
+        ]),
+        h('div', { display: 'flex', flexDirection: 'column', gap: 3, flex: 1 }, [
+          txt('SAT', { fontSize: 9.5, fontWeight: 700, color: C.error }),
+          txt('El master entregó una muestra con magnitud 1.0 tras el limitador. Eso sí es recorte. Queda encendido hasta que se limpia.', { fontSize: 9.5, color: C.muted }),
+        ]),
+        h('div', { display: 'flex', flexDirection: 'column', gap: 3, flex: 1 }, [
+          txt('sin marca', { fontSize: 9.5, fontWeight: 700, color: C.ok }),
+          txt('No garantiza ausencia de pico: con la ventana oculta el detector se detiene y la barra se redibuja cada 110 ms.', { fontSize: 9.5, color: C.muted }),
+        ]),
+      ]),
+    ]),
+  ]);
+}
+
+/* ================================================================== */
+/* Pantalla 4: ajustes con foco de teclado                            */
+/* ================================================================== */
+
+function focusRing(node) {
+  return h('div', { display: 'flex', padding: 3, borderRadius: 5, boxShadow: `0 0 0 2px ${C.focusRing}, 0 0 0 5px ${C.focusHalo}` }, [node]);
+}
+
+function settingsSheet() {
+  const campo = (label, valor, opts = {}) => h('div', { display: 'flex', flexDirection: 'column', gap: 5, width: 250 }, [
+    txt(label, { fontSize: 10, color: C.muted }),
+    opts.focus
+      ? focusRing(h('div', { display: 'flex', alignItems: 'center', padding: '7px 9px', background: C.panel2, border: `1px solid ${C.focusRing}`, borderRadius: 6, fontSize: 11.5 }, [txt(valor, {})]))
+      : h('div', { display: 'flex', alignItems: 'center', padding: '7px 9px', background: C.panel2, border: `1px solid ${C.line}`, borderRadius: 6, fontSize: 11.5 }, [txt(valor, {})]),
+  ]);
+  const toggle = (label, on, opts = {}) => {
+    const sw = h('div', { width: 34, height: 18, borderRadius: 999, background: on ? C.accent : C.line, display: 'flex', justifyContent: on ? 'flex-end' : 'flex-start', alignItems: 'center', padding: 2 }, [
+      h('div', { width: 14, height: 14, borderRadius: 999, background: on ? C.onAccent : C.muted }, []),
+    ]);
+    return h('div', { display: 'flex', alignItems: 'center', gap: 10, padding: '7px 0', borderBottom: `1px solid ${C.lineSoft}` }, [
+      h('div', { flex: 1, display: 'flex', flexDirection: 'column' }, [
+        txt(label, { fontSize: 11.5, color: C.text }),
+        txt(on ? 'Activado' : 'Desactivado', { fontSize: 9.5, color: on ? C.ok : C.faint }),
+      ]),
+      opts.focus ? focusRing(sw) : sw,
+    ]);
+  };
+
+  return h('div', { width: 1180, height: 740, boxSizing: 'border-box', display: 'flex', flexDirection: 'column', background: C.bg, color: C.text, fontFamily: 'UI' }, [
+    // barra del modal
+    h('div', { display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '12px 18px', background: C.panel2, borderBottom: `1px solid ${C.line}` }, [
+      h('div', { display: 'flex', flexDirection: 'column' }, [
+        txt('Ajustes de producción', { fontSize: 14, fontWeight: 700 }),
+        txt('Salida, límites y comportamiento del estudio', { fontSize: 10, color: C.faint }),
+      ]),
+      focusRing(h('div', { display: 'flex', alignItems: 'center', justifyContent: 'center', width: 26, height: 26, borderRadius: 5, background: C.panel, border: `1px solid ${C.line}`, fontSize: 13, color: C.muted }, [txt('×', {})])),
+    ]),
+    h('div', { display: 'flex', flex: 1, minHeight: 0 }, [
+      h('div', { width: 200, display: 'flex', flexDirection: 'column', gap: 2, padding: 12, borderRight: `1px solid ${C.line}` }, [
+        txt('Salida', { fontSize: 11, fontWeight: 700, color: C.accent, background: rgba(C.accent, 0.1), padding: '6px 9px', borderRadius: 5 }),
+        txt('Grabación', { fontSize: 11, color: C.muted, padding: '6px 9px' }),
+        txt('Audio', { fontSize: 11, color: C.muted, padding: '6px 9px' }),
+        txt('Teléfonos', { fontSize: 11, color: C.muted, padding: '6px 9px' }),
+        txt('Avanzado', { fontSize: 11, color: C.muted, padding: '6px 9px' }),
+      ]),
+      h('div', { flex: 1, display: 'flex', flexDirection: 'column', gap: 14, padding: 18 }, [
+        h('div', { display: 'flex', flexDirection: 'column', gap: 8 }, [
+          micro('PERFIL DE SALIDA'),
+          h('div', { display: 'flex', gap: 12 }, [
+            campo('Resolución', '1440p · 2560×1440'),
+            campo('Cuadros por segundo', '60 fps', { focus: true }),
+            campo('Bitrate de video', '6000 kbps'),
+          ]),
+        ]),
+        h('div', { display: 'flex', flexDirection: 'column', gap: 8 }, [
+          micro('LÍMITES'),
+          h('div', { display: 'flex', gap: 12 }, [
+            campo('Límite del limitador', '-1.0 dB'),
+            campo('Nivelador', 'Activado · -14 LUFS'),
+          ]),
+        ]),
+        h('div', { display: 'flex', flexDirection: 'column', gap: 2, paddingTop: 4 }, [
+          micro('COMPORTAMIENTO'),
+          toggle('Confirmar antes de salir al aire', true),
+          toggle('Monitorear audio en parlantes', false, { focus: true }),
+          toggle('Reducir cuadros con CPU alta', true),
+        ]),
+      ]),
+    ]),
+    h('div', { display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '10px 18px', background: C.panel2, borderTop: `1px solid ${C.line}` }, [
+      txt('El anillo de foco sigue el orden natural con Tab', { fontSize: 9.5, color: C.faint }),
+      h('div', { display: 'flex', gap: 8 }, [btn('Cancelar', 'ghost'), btn('Guardar', 'primary')]),
+    ]),
+  ]);
+}
+
+/* ================================================================== */
+/* Pantalla 5: transmisión + estados de grabación                     */
+/* ================================================================== */
+
+function broadcastSheet() {
+  const estado = (titulo, activo, texto) => h('div', {
+    display: 'flex', flexDirection: 'column', gap: 6, flex: 1, padding: 11, borderRadius: 7,
+    background: activo ? rgba(C.onair, 0.1) : C.panel,
+    border: `1px solid ${activo ? C.onair : C.line}`,
+  }, [
+    h('div', { display: 'flex', alignItems: 'center', gap: 8 }, [
+      h('div', { width: 8, height: 8, borderRadius: 999, background: activo ? C.onair : C.faint }, []),
+      txt(titulo, { fontSize: 11, fontWeight: 700, color: activo ? C.onair : C.muted }),
+    ]),
+    txt(texto, { fontSize: 10, color: C.muted }),
+  ]);
+  return h('div', { width: 1180, height: 740, boxSizing: 'border-box', display: 'flex', flexDirection: 'column', background: C.bg, color: C.text, fontFamily: 'UI', padding: 20, gap: 12 }, [
+    txt('Transmisión — estados y textos largos', { fontSize: 18, fontWeight: 700 }),
+    txt('El estado se lee sin depender del color, y el mensaje de error más largo no rompe la tarjeta', { fontSize: 11.5, color: C.muted }),
+    h('div', { display: 'flex', gap: 10 }, [
+      estado('Fuera del aire', false, 'Sin destino configurado'),
+      estado('Preparando', false, 'Conectando con el servidor RTMP…'),
+      estado('EN EL AIRE', true, '00:41:12 · 6000 kbps · 60 fps'),
+    ]),
+    h('div', { display: 'flex', flexDirection: 'column', gap: 7, padding: 13, background: C.panel, border: `1px solid ${C.line}`, borderRadius: 8 }, [
+      micro('BOTONES EN SUS TRES ESTADOS'),
+      h('div', { display: 'flex', gap: 10, alignItems: 'center' }, [
+        btn('Transmitir', 'primary'),
+        btn('Transmitiendo', 'live'),
+        btn('Detener grabación', 'rec'),
+        h('div', { display: 'flex', padding: 3, borderRadius: 5, boxShadow: `0 0 0 2px ${C.focusRing}, 0 0 0 5px ${C.focusHalo}` }, [btn('Grabar', 'ghost')]),
+        txt('← foco de teclado', { fontSize: 9.5, color: C.faint }),
+      ]),
+    ]),
+    h('div', { display: 'flex', flexDirection: 'column', gap: 7, padding: 13, background: rgba(C.error, 0.07), border: `1px solid ${rgba(C.error, 0.4)}`, borderRadius: 8 }, [
+      h('div', { display: 'flex', alignItems: 'center', gap: 8 }, [
+        txt('⚠', { fontSize: 13, color: C.error }),
+        txt('No se pudo conectar con rtmp://transmision.ejemplo.invalido/live — verifica la URL y las credenciales', { fontSize: 11, color: C.error, fontWeight: 700 }),
+      ]),
+      txt('El mensaje largo ocupa dos líneas sin empujar los botones: el contenedor crece en vertical y el texto envuelve.', { fontSize: 10, color: C.muted }),
+    ]),
+    h('div', { display: 'flex', flexDirection: 'column', gap: 7, padding: 13, background: C.panel, border: `1px solid ${C.line}`, borderRadius: 8 }, [
+      micro('TEXTO LARGO EN UNA FILA'),
+      h('div', { display: 'flex', alignItems: 'center', gap: 10 }, [
+        h('div', { flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0 }, [
+          txt('Cámara principal del estudio con nombre muy largo que no cabe', { fontSize: 11.5, color: C.text, overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' }),
+          txt('cámara · 2560×1440 · 60 fps · 6000 kbps', { fontSize: 9.5, color: C.faint, overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' }),
+        ]),
+        btn('Quitar', 'ghost'),
+      ]),
+    ]),
+  ]);
+}
+
+await shoot(mixerSheet(), '/tmp/caps/studio-mezclador.png');
+await shoot(settingsSheet(), '/tmp/caps/studio-ajustes.png');
+await shoot(broadcastSheet(), '/tmp/caps/studio-transmision.png');

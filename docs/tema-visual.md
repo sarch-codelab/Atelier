@@ -65,11 +65,45 @@ usarse en un monitor saturado o por alguien que no distingue rojo de verde.
 | Teléfono | palabra del estado («conectado», «reconectando») | — |
 | Escena al aire | etiqueta `PGM` | — |
 | Advertencia | icono ⚠ + texto | — |
-| **Nivel de audio** | **solo color** (verde/ámbar/rojo) | **`HOT` / `CLIP` con texto** |
+| **Nivel de audio** | **solo color** (verde/ámbar/rojo) | **`ALTO` / `SAT` con texto** |
+| **Foco de teclado** | **no existía** | **anillo `--focus-ring` + halo** |
 
-El medidor era el único estado que se comunicaba exclusivamente por color. Ahora,
-al pasar los umbrales, aparece una marca de texto al lado; además tiene
-`role="meter"` y `aria-valuenow`, para que un lector de pantalla lo anuncie.
+El medidor era el único estado que se comunicaba exclusivamente por color. Ahora
+tiene `role="meter"` y `aria-valuenow`, para que un lector de pantalla lo anuncie,
+y dos marcas de texto con significados distintos:
+
+- **`ALTO`** — la señal pasa el 70 % de la escala visual. Es una advertencia de
+  mezcla, **no** una medición de calidad: la escala no está calibrada en dBFS.
+- **`SAT`** — el master entregó una muestra con magnitud 1.0 después del
+  limitador. Eso sí es recorte real. Es un botón: queda enganchado hasta que el
+  operador lo limpia, porque un pico de dos milisegundos no se ve mirando.
+
+Antes la marca decía `CLIP` a partir del 92 % de la escala, **y era engañosa**:
+en esa cadena nada recortaba; el 92 % era solo el borde del dibujo. Se renombró.
+
+Dos límites que conviene tener escritos, porque el indicador tampoco puede
+prometer lo que no mide:
+
+1. **La ausencia de `SAT` no prueba ausencia de pico.** El detector se lee en
+   el bucle de dibujo (~cada 16 ms) sobre una ventana de 2048 muestras (~46 ms),
+   así que casi siempre hay solape; pero **si la ventana se oculta o se
+   minimiza, el bucle se detiene y la detección también**. La barra que se ve se
+   redibuja cada 110 ms; el detector no. Es una ayuda, no un certificado.
+2. **Con el limitador encendido (umbral −3 dB, 20:1) `SAT` normalmente no se
+   enciende**, porque la salida no llega a 1.0. Eso es el limitador trabajando,
+   no un fallo del indicador. Se enciende con el limitador apagado o desbordado.
+
+El color de la barra sigue al **nivel actual**; el latch de `SAT` no la pinta de
+rojo, para no mentir al revés (barra roja con nivel bajo).
+
+## 4b. Foco de teclado
+
+No había **ningún** `:focus` en los botones: un operador que trabaja con teclado
+no podía saber dónde estaba. Se agregó una regla única con `:focus-visible`
+(ratón no, teclado sí): anillo `--focus-ring` (`#eaffb8`, 14.7:1 sobre el fondo)
+más un halo oscuro de 4 px, que mantiene el contraste también sobre el botón
+lima y sobre los bloques de estado rojos. Los campos de texto ya no dependen de
+un cambio de borde tenue para indicar foco.
 
 ## 5. Cómo se hicieron las capturas (y qué no son)
 
@@ -89,10 +123,21 @@ Pero conviene ser exacto sobre lo que son:
   pero no el motor real del navegador de Electron;
 - puede diferir en detalles de medición de texto, sombras y bordes redondeados.
 
-**Lo que falta**: abrir Studio en Electron y mirarlo. Especialmente el
-desplazamiento, los estados de foco del teclado, el contraste real sobre un
-monitor de producción y las alturas de fila con textos largos. Eso no lo puede
-sustituir un render.
+**Lo que falta, y es requisito para fusionar**: abrir Studio en Electron y
+mirarlo. Estas capturas cubren cuatro pantallas —estudio, mezclador, ajustes y
+transmisión— y dentro de cada una los tres puntos que se pidieron revisar:
+
+| Punto | Dónde mirarlo |
+| --- | --- |
+| Foco de teclado | ajustes (campo, interruptor, botón cerrar) y transmisión (botón «Grabar») |
+| Textos largos | mezclador (nombre de micrófono), transmisión (URL de error, nombre de fuente) |
+| Grabación y emisión | transmisión: fuera del aire / preparando / **EN EL AIRE**, y los botones en sus tres estados |
+
+Aun así **no son capturas de la app**: son renders del diseño. El
+desplazamiento real, el contraste sobre un monitor de producción, la altura de
+fila con el texto real y el orden de tabulación solo se ven ejecutando el
+programa. Hasta que alguien abra Studio en Electron, este trabajo **no está
+aprobado para fusionar**, y así queda anotado en el PR.
 
 ## 6. Lo que no se tocó
 

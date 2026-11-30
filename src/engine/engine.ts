@@ -3,6 +3,7 @@ import { addLog, getState, setActiveScene, setAdRuntime, setPreviewScene, subscr
 import { phoneBridge } from '../phone/bridge';
 import { describeStream } from '../phone/retry';
 import { buildRtmpUrl, fileStamp, mediaUrl, pickRecorderFormat, type RecorderFormat } from './media';
+import { clipsFloat, peakOfBytes } from './metering';
 
 /** Fuente de Atelier Phone sin teléfono vinculado: no se crea decodificador. */
 function phoneUnlinked(source: Source): boolean {
@@ -77,12 +78,33 @@ class StudioEngine {
   private creating = new Set<string>();
   private failed = new Map<string, number>();
   private meters = new Map<string, number>();
+  /**
+   * Saturación **real del master**: se enciende cuando una muestra entregada
+   * tiene magnitud exactamente 1.0 (o más). No se apaga sola: un pico de 2 ms
+   * no se ve mirando el medidor, así que queda enganchado hasta que el operador
+   * lo limpie. Es el único indicador que demuestra recorte; el resto de la
+   * escala es relativo.
+   *
+   * Ojo, y esto es intencionado: con el limitador encendido (umbral -3 dB,
+   * 20:1) la salida no llega a 1.0, así que `SAT` normalmente **no** se
+   * enciende. Eso no es un fallo del indicador: significa que el limitador
+   * está haciendo su trabajo. Se enciende si el limitador está apagado o si
+   * la señal lo desborda.
+   */
+  private masterSaturated = false;
   private audio: AudioContext | null = null;
   private master: GainNode | null = null;
   private monitor: GainNode | null = null;
   private dest: MediaStreamAudioDestinationNode | null = null;
   private masterAnalyser: AnalyserNode | null = null;
   private masterBuf: Uint8Array<ArrayBuffer> | null = null;
+  /**
+   * Analizador en punto flotante, **solo** para detectar saturación real: con
+   * bytes no se puede distinguir 0.99 de 1.0, y decir "satura" con eso sería
+   * una indicación engañosa.
+   */
+  private masterFloat: AnalyserNode | null = null;
+  private masterFloatBuf: Float32Array<ArrayBuffer> | null = null;
   private masterMeter = 0;
   private limiter: DynamicsCompressorNode | null = null;
   private normalizer: GainNode | null = null;
@@ -192,6 +214,9 @@ class StudioEngine {
       this.masterAnalyser = audio.createAnalyser();
       this.masterAnalyser.fftSize = 512;
       this.masterBuf = new Uint8Array(new ArrayBuffer(this.masterAnalyser.fftSize));
+      this.masterFloat = audio.createAnalyser();
+      this.masterFloat.fftSize = 2048;
+      this.masterFloatBuf = new Float32Array(new ArrayBuffer(this.masterFloat.fftSize * 4));
       this.monitor = audio.createGain();
       this.dest = audio.createMediaStreamDestination();
       this.normalizer = audio.createGain();
@@ -200,7 +225,17 @@ class StudioEngine {
       // master -> nivelador -> limitador -> medidor/parlantes/salida
       this.master.connect(this.normalizer);
       this.normalizer.connect(this.limiter);
-      this.limiter.connect(this.masterAnalyser);
+      // El medidor de bytes y el detector de saturación van **después del
+      // limitador**: ahí la muestra ya está recortada a 1.0, que es justo lo
+      // que hay que detectar. Un analizador antes del limitador vería picos
+      // que la salida nunca entrega.
+      //
+      // Van **en serie** (limitador → float → bytes → salidas) y no en
+      // paralelo: un `AnalyserNode` colgado sin camino hasta un destino no
+      // tiene garantizado que el navegador lo procese, y el detector leería
+      // silencio para siempre. Un analizador es pasante: no toca el audio.
+      this.limiter.connect(this.masterFloat);
+      this.masterFloat.connect(this.masterAnalyser);
       this.masterAnalyser.connect(this.monitor);
       this.monitor.connect(audio.destination);
       this.masterAnalyser.connect(this.dest);
@@ -264,25 +299,37 @@ class StudioEngine {
     return this.masterMeter;
   }
 
+  /** ¿El master entregó alguna muestra al límite desde el último reinicio? */
+  hasMasterSaturated(): boolean {
+    return this.masterSaturated;
+  }
+
+  /** Limpia el aviso de saturación (el operador ya vio el pico). */
+  clearMasterSaturation(): void {
+    this.masterSaturated = false;
+  }
+
   private readMeters() {
     for (const [id, handle] of this.handles) {
       if (!handle.analyser || !handle.buf) continue;
       handle.analyser.getByteTimeDomainData(handle.buf);
-      let peak = 0;
-      for (let i = 0; i < handle.buf.length; i++) {
-        const value = Math.abs(handle.buf[i] - 128) / 128;
-        if (value > peak) peak = value;
-      }
-      this.meters.set(id, peak);
+      this.meters.set(id, peakOfBytes(handle.buf));
     }
     if (this.masterAnalyser && this.masterBuf) {
       this.masterAnalyser.getByteTimeDomainData(this.masterBuf);
-      let peak = 0;
-      for (let i = 0; i < this.masterBuf.length; i++) {
-        const value = Math.abs(this.masterBuf[i] - 128) / 128;
-        if (value > peak) peak = value;
+      this.masterMeter = peakOfBytes(this.masterBuf);
+      // 127/128 es el mayor valor que puede devolver un byte de 8 bits: es el
+      // borde de la escala, no prueba de recorte. Se deja como umbral visible
+      // (`ALTO`), no como saturación.
+      //
+      // La saturación real se mide con un analizador de punto flotante, donde
+      // 1.0 significa exactamente "no entra más". Con el byte no se puede
+      // distinguir 0.99 de 1.0, y afirmar "satura" con eso sería mentir.
+      if (this.masterFloat && this.masterFloatBuf) {
+        this.masterFloat.getFloatTimeDomainData(this.masterFloatBuf);
+        // Enganchado: una vez encendido no se apaga solo (ver clearMasterSaturation).
+        if (clipsFloat(this.masterFloatBuf)) this.masterSaturated = true;
       }
-      this.masterMeter = peak;
     }
   }
 
