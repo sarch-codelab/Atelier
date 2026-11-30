@@ -3,12 +3,26 @@ import { engine } from '../engine/engine';
 import { setOutput, updateSource } from '../state/store';
 import { useStore } from '../state/useStore';
 
+/**
+ * Medidor de nivel.
+ *
+ * El color **no es el único indicador**: quien no distinga verde de ámbar de
+ * rojo (o mire una pantalla con poca saturación) tiene que poder saber si está
+ * saturando. Por eso, cuando el nivel pasa los umbrales, aparece una marca de
+ * texto `HOT`/`CLIP` al lado. El `title` y el `role` lo dicen también para un
+ * lector de pantalla.
+ */
 function Meter({ level }: { level: number }) {
   const percent = Math.min(100, Math.round(level * 140));
+  const state = percent > 92 ? 'clip' : percent > 70 ? 'hot' : 'ok';
+  const marca = state === 'clip' ? 'CLIP' : state === 'hot' ? 'HOT' : '';
   return (
-    <div className="meter">
-      <div className={`meter-fill ${percent > 92 ? 'is-clip' : percent > 70 ? 'is-hot' : ''}`} style={{ width: `${percent}%` }} />
-    </div>
+    <span className="meter-wrap">
+      <span className="meter" role="meter" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100} aria-label={`Nivel ${percent}%`}>
+        <span className={`meter-fill ${state === 'clip' ? 'is-clip' : state === 'hot' ? 'is-hot' : ''}`} style={{ width: `${percent}%` }} />
+      </span>
+      {marca && <em className={`meter-tag is-${state}`}>{marca}</em>}
+    </span>
   );
 }
 
