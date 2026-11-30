@@ -135,3 +135,18 @@ test('describeStream resume video y audio del MediaStream', () => {
   } as unknown as MediaStream;
   assert.equal(streamHasVideo(disconnected), false);
 });
+
+test('métricas: si framesDecoded no crece se usa framesPerSecond del navegador', () => {
+  const previous = sample({ at: 1000, framesDecoded: 300, fps: undefined });
+  const current = sample({ at: 3000, framesDecoded: 300, fps: 25 });
+  const metrics = metricsFromSamples(previous, current);
+  assert.equal(metrics.fps, 25, 'se informa el FPS que el navegador sí reporta');
+});
+
+test('métricas: un contador de paquetes que retrocede reinicia sin inventar pérdida', () => {
+  const previous = sample({ at: 1000, bytesReceived: 500_000, packetsReceived: 5000, packetsLost: 40 });
+  const current = sample({ at: 2000, bytesReceived: 900, packetsReceived: 10, packetsLost: 1 });
+  const metrics = metricsFromSamples(previous, current);
+  assert.equal(metrics.packetsLost, 0);
+  assert.equal(metrics.lossPercent, 0, 'el flujo se reinició: no hay pérdida medible');
+});

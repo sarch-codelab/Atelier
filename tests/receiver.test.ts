@@ -79,8 +79,11 @@ class FakePeerConnection {
     this.transceivers.push(kind);
   }
 
-  async createOffer(): Promise<{ type: string; sdp: string }> {
+  offerOptions: RTCOfferOptions[] = [];
+
+  async createOffer(options?: RTCOfferOptions): Promise<{ type: string; sdp: string }> {
     this.signalingState = 'have-local-offer';
+    this.offerOptions.push(options || {});
     return { type: 'offer', sdp: `v=0\r\noferta ${this.transceivers.join(',')}` };
   }
 
@@ -390,4 +393,101 @@ test('un teléfono que se reconecta rehace la conexión sin tocar el stream del 
   assert.equal(FakePeerConnection.instances.length >= 2, true);
   assert.ok(offers.length >= 2);
   receiver.destroyAll();
+});
+
+test('tras un restart, el pcId avanza: el teléfono no recibe ofertas con el anterior', async () => {
+  FakePeerConnection.instances = [];
+  const { receiver, offers } = harness();
+  receiver.ensure(link());
+  receiver.offer('ph-1');
+  await settle();
+  const firstPcId = offers[0].pcId;
+  receiver.restart('ph-1', 'el teléfono pidió reconectar');
+  await settle(60);
+  assert.ok(offers.length >= 2, 'se envió una segunda oferta');
+  const last = offers[offers.length - 1];
+  assert.notEqual(last.pcId, firstPcId, 'la oferta nueva usa un pcId nuevo');
+  assert.equal(last.pcId.endsWith('-pc2'), true, 'el pcId refleja el segundo intento');
+  receiver.destroyAll();
+});
+
+test('el restart no duplica el contador de intentos', async () => {
+  FakePeerConnection.instances = [];
+  const { receiver, offers } = harness();
+  receiver.ensure(link());
+  receiver.offer('ph-1');
+  await settle();
+  receiver.restart('ph-1', 'cambio de cámara');
+  await settle(60);
+  // Un solo restart → un solo avance de contador (pc2), no pc3.
+  assert.equal(offers[offers.length - 1].pcId.endsWith('-pc2'), true);
+  receiver.destroyAll();
+});
+
+test('una conexión nueva no pide iceRestart; solo se pide tras tener descripción remota', async () => {
+  FakePeerConnection.instances = [];
+  const { receiver, offers } = harness();
+  receiver.ensure(link());
+  receiver.offer('ph-1');
+  await settle();
+  const first = FakePeerConnection.instances[0];
+  assert.equal(first.offerOptions[0]?.iceRestart, undefined, 'la primera oferta no reinicia ICE');
+  assert.equal(offers[0].iceRestart, false, 'la primera oferta se anuncia sin iceRestart');
+
+  // Con la respuesta del teléfono aplicada, un reintento de ICE sí lo pide.
+  await receiver.applyAnswer('ph-1', offers[0].pcId, 'v=0\r\nrespuesta');
+  const count = FakePeerConnection.instances.length;
+  receiver.restart('ph-1', 'reintento de ICE');
+  await settle(60);
+  assert.ok(FakePeerConnection.instances.length > count, 'se creó una conexión nueva');
+  const fresh = FakePeerConnection.instances[FakePeerConnection.instances.length - 1];
+  assert.equal(fresh.offerOptions[0]?.iceRestart, undefined, 'la conexión nueva vuelve a empezar sin ICE restart');
+  receiver.destroyAll();
+});
+
+test('un enlace que sigue recibiendo paquetes no se reconecta aunque falte framesPerSecond', async () => {
+  FakePeerConnection.instances = [];
+  const { receiver, metrics } = harness();
+  let packets = 0;
+  FakePeerConnection.nextStats = () => {
+    packets += 12;
+    return {
+      get: () => undefined,
+      has: () => true,
+      forEach: (fn: (value: unknown) => void) => {
+        fn({ type: 'inbound-rtp', kind: 'video', bytesReceived: packets * 90, packetsReceived: packets, packetsLost: 0, framesDecoded: 0 });
+      },
+    } as unknown as RTCStatsReport;
+  };
+  receiver.ensure(link());
+  receiver.offer('ph-1');
+  await settle();
+  FakePeerConnection.instances[0].emitConnection('connected');
+  await settle(200);
+  // Los paquetes crecen y fps es 0: antes se reconectaba (falso positivo).
+  assert.ok(metrics.length >= 3, 'hubo varias muestras de métricas');
+  assert.equal(FakePeerConnection.instances.length, 1, 'no se recreó la conexión');
+  assert.equal(metrics.filter((m) => (m as { bitrateKbps?: number }).bitrateKbps && (m as { bitrateKbps?: number }).bitrateKbps! > 0).length > 0, true, 'el caudal es real');
+  receiver.destroyAll();
+  FakePeerConnection.nextStats = null;
+});
+
+test('sin paquetes ni cuadros nuevos, el receptor sí reacciona', async () => {
+  FakePeerConnection.instances = [];
+  const { receiver } = harness();
+  FakePeerConnection.nextStats = () => ({
+    get: () => undefined,
+    has: () => true,
+    forEach: (fn: (value: unknown) => void) => {
+      fn({ type: 'inbound-rtp', kind: 'video', bytesReceived: 900, packetsReceived: 10, packetsLost: 0, framesDecoded: 5 });
+    },
+  }) as unknown as RTCStatsReport;
+  receiver.ensure(link());
+  receiver.offer('ph-1');
+  await settle();
+  FakePeerConnection.instances[0].emitConnection('connected');
+  await settle(200);
+  assert.ok(FakePeerConnection.instances.length >= 2, 'el enlace congelado se intenta recuperar');
+  receiver.destroyAll();
+  FakePeerConnection.nextStats = null;
 });

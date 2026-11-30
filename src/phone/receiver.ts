@@ -178,7 +178,9 @@ export class PhoneReceiver {
     }
     session.restarts += 1;
     this.host.log?.('info', `Atelier Phone: reinicio de conexión (${reason})`);
-    this.rebuild(session, 'reconectando', 'renegociando enlace');
+    // El contador ya se incrementó: `rebuild` no debe volver a incrementarlo o
+    // el pcId no avanzaría y el teléfono seguiría con el anterior.
+    this.rebuild(session, 'reconectando', 'renegociando enlace', false);
   }
 
   /** El socket del teléfono volvió: se da por reconectado al servicio. */
@@ -200,8 +202,12 @@ export class PhoneReceiver {
     return false;
   }
 
-  /** Renueva la conexión completa conservando el MediaStream que usa el motor. */
-  private rebuild(session: LinkSession, state: PhoneLinkState, detail: string) {
+  /**
+   * Renueva la conexión completa conservando el MediaStream que usa el motor.
+   * `countAttempt` es falso cuando quien llama ya incrementó `session.restarts`.
+   */
+  private rebuild(session: LinkSession, state: PhoneLinkState, detail: string, countAttempt = true) {
+    if (countAttempt) session.restarts += 1;
     const keep = session.stream;
     this.closePeer(session);
     session.pcId = pcIdFor(session.link.id, session.restarts + 1);
@@ -286,10 +292,14 @@ export class PhoneReceiver {
       window.setTimeout(() => this.negotiate(session, iceRestart), 400);
       return;
     }
+    // Una conexión recién creada no tiene credenciales ICE que reiniciar: pedir
+    // `iceRestart` ahí es innecesario y en algunos motores deja la oferta sin
+    // resolver. Solo se pide cuando ya hubo una descripción remota.
+    const restart = iceRestart && !!pc.remoteDescription;
     try {
-      const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
+      const offer = await pc.createOffer(restart ? { iceRestart: true } : undefined);
       await pc.setLocalDescription(offer);
-      this.host.offer(session.link.id, session.pcId, pc.localDescription?.sdp || offer.sdp || '', { iceRestart });
+      this.host.offer(session.link.id, session.pcId, pc.localDescription?.sdp || offer.sdp || '', { iceRestart: restart });
     } catch (err) {
       this.host.log?.('error', `Atelier Phone: no se pudo crear la oferta (${String((err as Error)?.message || err)})`);
     }
@@ -382,6 +392,9 @@ export class PhoneReceiver {
   private startStats(session: LinkSession) {
     this.stopStats(session);
     let frozenSamples = 0;
+    // Los paquetes que siguen entrando demuestran que el enlace no está congelado
+    // aunque el navegador no informe `framesPerSecond` (algunos WebViews lo omiten).
+    let lastPackets = -1;
     const collect = async () => {
       const pc = session.pc;
       if (!pc || pc.connectionState === 'closed') return;
@@ -395,7 +408,12 @@ export class PhoneReceiver {
         this.host.metrics(session.link.id, { ...metrics });
         // Sin cuadros nuevos durante dos muestras y con el PC «conectado»:
         // el enlace está congelado. Se intenta un reinicio ICE, no un valor falso.
-        const frozen = metrics.fps === 0 || metrics.fps == null;
+        // Si los paquetes siguen llegando, hay flujo: no se reconecta por un
+        // `framesPerSecond` ausente.
+        const packets = sample.packetsReceived ?? 0;
+        const flowing = lastPackets >= 0 && packets > lastPackets;
+        lastPackets = packets;
+        const frozen = !flowing && (metrics.fps === 0 || metrics.fps == null);
         frozenSamples = frozen ? frozenSamples + 1 : 0;
         if (frozenSamples >= 2 && pc.connectionState === 'connected') {
           frozenSamples = 0;
@@ -404,7 +422,6 @@ export class PhoneReceiver {
             return;
           }
           this.host.log?.('warn', `Atelier Phone: ${session.link.label || session.link.id} dejó de recibir cuadros; se reconecta`);
-          session.restarts += 1;
           this.rebuild(session, 'reconectando', 'sin cuadros nuevos; reconectando');
         }
       } catch {

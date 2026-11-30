@@ -79,10 +79,18 @@ export function metricsFromSamples(
   if (current.audioLevel !== null) out.audioLevel = Math.max(0, Math.min(1, current.audioLevel));
 
   if (previous && seconds > 0) {
-    if (current.framesDecoded >= previous.framesDecoded) {
-      const measured = (current.framesDecoded - previous.framesDecoded) / seconds;
-      out.fps = round(measured, 1);
+    const decodedDelta = current.framesDecoded - previous.framesDecoded;
+    if (decodedDelta > 0) {
+      out.fps = round(decodedDelta / seconds, 1);
+    } else if (decodedDelta === 0 && current.fps !== null && current.fps > 0) {
+      // Algunos WebViews no mantienen `framesDecoded` pero sí `framesPerSecond`:
+      // se usa el valor del navegador en vez de informar 0.
+      out.fps = round(current.fps, 1);
+    } else if (decodedDelta === 0) {
+      out.fps = 0;
     }
+    // Un contador que retrocede es un flujo reiniciado: el FPS queda ausente,
+    // no se inventa un valor.
     if (current.bytesReceived >= previous.bytesReceived) {
       out.bitrateKbps = Math.round(((current.bytesReceived - previous.bytesReceived) * 8) / seconds / 1000);
     }

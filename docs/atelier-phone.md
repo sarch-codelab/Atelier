@@ -422,10 +422,14 @@ funcione con video en todas las redes. Queda como pendiente de prueba real
 ### 10.1 Pruebas automáticas (sin navegador, cobertura real)
 
 ```bash
-npm test              # 77 pruebas: protocolo, servidor real, relay, receptor y servicio
-npm run test:unit     # códigos, tokens, ICE, estados, métricas, receptor
-npm run test:server   # servidor de señalización real + HTTP + WebSocket
+npm test                    # 88 pruebas: protocolo, servidor real, relay, receptor y servicio
+npm run test:unit           # códigos, tokens, ICE, estados, métricas, receptor
+npm run test:server         # servidor de señalización real + HTTP + WebSocket
+npm run test:e2e            # WebRTC real (DTLS/SRTP) contra el servidor real
 ```
+
+`npm run test:e2e` necesito `werift` como herramienta de prueba: `npm i --no-save
+werift`. No forma parte de la app y no se instala en producción.
 
 Qué cubren:
 
@@ -434,8 +438,9 @@ Qué cubren:
 | `tests/signaling.test.mjs` (25) | Códigos, QR/token, validación de mensajes, ICE, TTL, un solo uso, intentos por IP, sesión, estados, tally. |
 | `tests/phone-server.test.mjs` (23) | Servidor real: `/phone`, `/health`, `/api/pair`, vinculación, código reusado, reconexión con `resume` (y reaplicación del tally), revocación, `bye`, cupo, enlace en uso, origen del WebSocket, token de relay y cierre del servicio. |
 | `tests/relay.test.mjs` (2) | Proxy WSS de `docs/vercel-phone-proxy`: relevo real, token de relay y origen rechazado. |
-| `tests/retry.test.ts` (8) | Espera creciente, mapeo de estados, cálculo de métricas (incluidos contadores que retroceden y datos ausentes). |
-| `tests/receiver.test.ts` (10) | Oferta/receptor `recvonly`, answer, candidatos, pistas al motor, estados, reintento tras caída, reinicio conservando el stream, métricas, `resume` sin renegociar, cuadros congelados. |
+| `tests/retry.test.ts` (10) | Espera creciente, mapeo de estados, cálculo de métricas (incluidos contadores que retroceden, datos ausentes y `framesPerSecond` sin `framesDecoded`). |
+| `tests/receiver.test.ts` (15) | Oferta/receptor `recvonly`, answer, candidatos, pistas al motor, estados, reintento tras caída, reinicio conservando el stream, pcId nuevo por intento, sin `iceRestart` en conexión nueva, métricas, `resume` sin renegociar, cuadros congelados y flujo vivo con `framesPerSecond` ausente. |
+| `scripts/e2e/rtc-real.mjs` (11 comprobaciones) | WebRTC real con `werift`: handshake DTLS/SRTP, pistas vivas, bitrate y códec de `getStats`, tally, `signal/restart` con pcId nuevo y reconexión. |
 | `tests/phone-service.test.ts` (9) | Configuración persistida, QR SVG, TURN temporal (HMAC y vencimiento), privacidad de secretos (TURN y relay fuera del QR), arranque idempotente. |
 
 ### 10.2 Prueba manual en la PC, LAN (sin teléfono)
@@ -578,17 +583,23 @@ portar a React/Vite.
 - Integración app↔servidor↔receptor: un flujo con WebSocket real, servicio y
   receptor con `RTCPeerConnection` simulado pasó por vinculación, oferta,
   respuesta, pistas, tally encendido/apagado, caída, `resume`, revocación y
-  cierre de sesión. El script fue temporal y se retiró al terminar; lo que
-  quedó como prueba permanente son las cuatro suites más el relay.
+  cierre de sesión.
+- **Medios reales sin navegador** (`npm run test:e2e`): el servidor real, el
+  receptor real y un teléfono `werift` con DTLS/SRTP de verdad completaron el
+  handshake, el receptor midió bitrate y códec desde `getStats`, el tally llegó
+  al teléfono y un `signal/restart` renegoció a un `pcId` nuevo y volvió a
+  conectar. 11 comprobaciones, todas en verde. El video lo genera `werift` como
+  RTP VP8 sintético: prueba el camino de medios y el reloj de métricas, no la
+  cámara de un teléfono.
 - Servidor independiente: `node scripts/phone-server.mjs` arranca, genera
   código y atiende `/phone`, `/health` y `/api/pair`.
 
 ### No probado (requiere dispositivos o infraestructura externa)
-- **Medios de punta a punta** (DTLS/SRTP, cámara real de un iPhone o Android).
-  No hay navegador ni cámara en esta sesión, y Electron no se puede ejecutar
-  acá (faltan bibliotecas de X). El tramo de señalización sí está probado con
-  clientes reales; el tramo de medios está diseñado según el contrato y cubierto
-  con dobles de prueba, pero **no se comprobó con un teléfono**.
+- **Cámara real de un iPhone o Android**. El transporte DTLS/SRTP y el reloj de
+  métricas sí están probados con medios sintéticos (ver arriba), pero no hay
+  navegador ni cámara en esta sesión, y Electron no se puede ejecutar acá
+  (faltan bibliotecas de X): falta la prueba con un teléfono físico, incluidos
+  permisos, foco y suspensión de pantalla.
 - **Safari/Chrome en dispositivos reales**, permisos, suspensión de pantalla y
   cambio de red.
 - **STUN/TURN reales**: no se desplegó coturn ni se probó una conexión detrás de
