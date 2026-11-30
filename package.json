@@ -47,6 +47,13 @@
     "win": {
       "target": "portable",
       "artifactName": "ATELIER-${version}-portable.exe"
+    },
+    "icon": "build/icon.png",
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "icon": "build/icon.png"
     }
   },
   "dependencies": {

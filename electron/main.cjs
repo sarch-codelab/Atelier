@@ -1225,6 +1225,15 @@ function createWindow() {
     show: false,
     backgroundColor: '#0b0d10',
     title: 'ATELIER',
+    // Icono de la ventana (barra de título y Alt+Tab en Windows). El del
+    // ejecutable lo pone electron-builder desde build/icon.ico; en desarrollo
+    // Windows usa este si el `.exe` es el genérico de Electron.
+    // Dentro del .asar la ruta `build/` no existe, pero Electron no necesita el
+    // icono explícito ahí: usa el del ejecutable. Solo se resuelve si el
+    // archivo está (mismo criterio que otros recursos opcionales del proyecto).
+    icon: fs.existsSync(path.join(__dirname, '..', 'build', 'icon.png'))
+      ? path.join(__dirname, '..', 'build', 'icon.png')
+      : undefined,
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),

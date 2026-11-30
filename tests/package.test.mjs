@@ -175,3 +175,50 @@ test('el staging del paquete se puede ejecutar como app instalada', () => {
   assert.match(output, /ok/);
   fs.rmSync(tmp, { recursive: true, force: true });
 });
+
+/* ------------------------------------------------------------------ */
+/* Icono de la app                                                     */
+/* ------------------------------------------------------------------ */
+
+test('el icono de la app existe, es de 512 y tiene su .ico', () => {
+  const png = path.join(ROOT, 'build', 'icon.png');
+  const ico = path.join(ROOT, 'build', 'icon.ico');
+  assert.ok(fs.existsSync(png), 'falta build/icon.png');
+  assert.ok(fs.existsSync(ico), 'falta build/icon.ico');
+
+  // PNG: 512x512 mínimo para que electron-builder genere los demás tamaños.
+  const head = fs.readFileSync(png).subarray(0, 24);
+  assert.equal(head.subarray(1, 4).toString(), 'PNG', 'no es un PNG');
+  const width = head.readUInt32BE(16);
+  const height = head.readUInt32BE(20);
+  assert.ok(width >= 512 && height >= 512, `sería ${width}x${height}`);
+  assert.equal(width, height, 'el icono debe ser cuadrado');
+
+  // ICO: cabecera válida y las medidas que Windows usa de verdad.
+  const icoData = fs.readFileSync(ico);
+  assert.equal(icoData.readUInt16LE(0), 0, 'reservado debe ser 0');
+  assert.equal(icoData.readUInt16LE(2), 1, 'tipo debe ser 1 (ico)');
+  const count = icoData.readUInt16LE(4);
+  assert.ok(count >= 5, `solo ${count} tamaños en el .ico`);
+  const sizes = [];
+  for (let i = 0; i < count; i += 1) {
+    const off = 6 + i * 16;
+    sizes.push(icoData[off] || 256);
+  }
+  for (const esperado of [16, 32, 48, 256]) {
+    assert.ok(sizes.includes(esperado), `el .ico no tiene ${esperado}px (tiene ${sizes.join(',')})`);
+  }
+});
+
+test('electron-builder recibe el icono', () => {
+  assert.equal(pkg.build.icon, 'build/icon.png');
+  assert.equal(pkg.build.linux.icon, 'build/icon.png');
+});
+
+test('la ventana usa el icono y no se rompe si falta', () => {
+  const main = fs.readFileSync(path.join(ROOT, 'electron', 'main.cjs'), 'utf8');
+  // La ruta `build/` no existe dentro del .asar: la referencia tiene que ser
+  // condicional o la ventana se abriría sin icono (o con un error).
+  assert.match(main, /icon: fs\.existsSync\(/, 'el icono de la ventana debe ser condicional');
+  assert.match(main, /'build', 'icon\.png'/);
+});
