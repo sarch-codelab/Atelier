@@ -8,7 +8,10 @@
  *  - el navegador del sistema es el único lugar donde se escribe la
  *    contraseña. La app nunca ve credenciales del usuario;
  *  - el redirect vuelve a `http://127.0.0.1:<puerto>` (loopback), que es lo que
- *    RFC 8252 recomienda para nativas;
+ *    RFC 8252 recomienda para nativas. El puerto NO es aleatorio: Supabase
+ *    compara `redirect_uri` por igualdad exacta **incluido el puerto** y no
+ *    aplica la excepción de puerto efímero, así que el puerto se fija en la
+ *    configuración y se registra una vez;
  *  - `state` y `code_verifier` se validan al volver: si no coinciden, se
  *    descarta la respuesta (protección contra respuesta cruzada).
  *
@@ -57,7 +60,30 @@ export function decodeJwtPayload(token) {
  * @param {string|string[]} options.audience Audiencia esperada.
  * @param {() => number} [options.now]
  */
-export async function verifyJwt({ token, keyFor, issuer, audience, now = Date.now }) {
+/**
+ * Dos tokens, dos propósitos (no son intercambiables):
+ *
+ *  - **ID token**: dice *quién* es el usuario. `aud` = `client_id` del cliente
+ *    al que se emitió y `typ` distinto de `at+jwt`/`access+jwt`. Sirve para
+ *    abrir sesión en el cliente que lo pidió.
+ *  - **Access token**: dice *a qué* puede acceder. `aud` = `authenticated` (el
+ *    rol de Postgres) y `typ` = `at+jwt`/`access+jwt`. Sirve para que el relay
+ *    y los servicios lo acepten.
+ *
+ * Presentar un ID token al relay no debe servir aunque la firma sea válida: es
+ * de otra audiencia. Por eso `audience` es obligatoria de facto: sin ella la
+ * función no valida ese punto y quien la llame se estaría saltando el control.
+ *
+ * @param {object} options
+ * @param {string} options.token JWT compacto.
+ * @param {(kid:string) => Promise<object|null>} options.keyFor
+ * @param {string} options.issuer
+ * @param {string|string[]} options.audience Audiencia esperada (`authenticated`
+ *   para el relay; el `client_id` para un ID token).
+ * @param {'id'|'access'} [options.kind] Tipo esperado; rechaza el otro.
+ * @param {() => number} [options.now]
+ */
+export async function verifyJwt({ token, keyFor, issuer, audience, kind = '', now = Date.now }) {
   const parts = String(token || '').split('.');
   if (parts.length !== 3) return { ok: false, error: 'formato' };
   let header;
@@ -79,9 +105,15 @@ export async function verifyJwt({ token, keyFor, issuer, audience, now = Date.no
     // `keyFor` puede devolver un KeyObject, un JWK o PEM. `createPublicKey`
     // acepta JWK y PEM; un KeyObject se usa tal cual.
     const publicKey =
-      key && typeof key === 'object' && typeof key.type === 'string' && key.type === 'public'
+      // Un KeyObject ya es una clave utilizable (`type` es 'public'/'private',
+      // no 'publicKey'); pasarlo por `createPublicKey` lo rechaza.
+      key instanceof crypto.KeyObject
         ? key
-        : crypto.createPublicKey(key);
+        : // Un JWKS entrega JWK, y `createPublicKey` exige `format: 'jwk'`
+          // explícito: sin él intenta interpretarlo como PEM y falla.
+          key && typeof key === 'object' && typeof key.kty === 'string'
+          ? crypto.createPublicKey({ key, format: 'jwk' })
+          : crypto.createPublicKey(key);
     if (header.alg === 'EdDSA') {
       valid = crypto.verify(null, Buffer.from(`${parts[0]}.${parts[1]}`), publicKey, Buffer.from(parts[2], 'base64url'));
     } else if (header.alg === 'ES256') {
@@ -102,10 +134,22 @@ export async function verifyJwt({ token, keyFor, issuer, audience, now = Date.no
   if (!valid) return { ok: false, error: 'firma' };
 
   if (issuer && payload.iss !== issuer) return { ok: false, error: 'emisor' };
+
+  // `typ` solo se exige si el llamador pide un tipo: los proveedores reales no
+  // son consistentes con este campo, así que el control fuerte es `aud`.
+  const typ = String(header.typ || '');
+  if (kind === 'access' && typ && typ !== 'at+jwt' && typ !== 'access+jwt') {
+    return { ok: false, error: 'tipo: se esperaba un access token' };
+  }
+  if (kind === 'id' && (typ === 'at+jwt' || typ === 'access+jwt')) {
+    return { ok: false, error: 'tipo: se esperaba un ID token' };
+  }
+
   const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
   const wanted = Array.isArray(audience) ? audience : [audience];
   if (audience && !wanted.some((item) => aud.includes(item))) return { ok: false, error: 'audiencia' };
-  if (typeof payload.exp === 'number' && payload.exp * 1000 <= now()) return { ok: false, error: 'vencido' };
+  if (typeof payload.exp !== 'number') return { ok: false, error: 'sin vencimiento' };
+  if (payload.exp * 1000 <= now()) return { ok: false, error: 'vencido' };
   if (typeof payload.nbf === 'number' && payload.nbf * 1000 > now() + 60_000) {
     return { ok: false, error: 'todavía no válido' };
   }
@@ -125,12 +169,46 @@ export function createNativeOidcClient({
   issuer = '',
   clientId = '',
   scopes = 'openid profile email',
-  redirectPort = 0,
+  /**
+   * Puerto fijo del redirect loopback. No se deja en 0 (efímero) a propósito:
+   * el proveedor compara `redirect_uri` carácter por carácter, puerto incluido,
+   * y una lista de 65 535 puertos registrados no es una configuración seria.
+   */
+  redirectPort = 45871,
   openExternal = () => {},
   fetchImpl = globalThis.fetch,
   logger = () => {},
+  /**
+   * Solo para pruebas: permite fijar el `nonce`. En producción se genera con
+   * `crypto.randomBytes` y nunca se reutiliza.
+   */
+  nonceFactory = () => crypto.randomBytes(24).toString('base64url'),
 } = {}) {
   let discovery = null;
+  let jwks = null;
+  let jwksFetchedAt = 0;
+  /** El proveedor puede rotar claves: no se cachea el JWKS para siempre. */
+  const JWKS_MAX_AGE_MS = 60 * 60_000;
+
+  /** Clave pública del `kid` pedido; si no está o venció la caché, se recarga. */
+  async function keyFor(kid) {
+    const load = async () => {
+      const doc = await discover();
+      const response = await fetchImpl(doc.jwks_uri, { signal: AbortSignal.timeout?.(8000) });
+      if (!response.ok) throw new Error(`JWKS falló (${response.status})`);
+      jwks = await response.json();
+      jwksFetchedAt = Date.now();
+    };
+    if (!jwks || Date.now() - jwksFetchedAt > JWKS_MAX_AGE_MS) await load();
+    const find = () => (jwks?.keys || []).find((key) => String(key.kid) === kid) || null;
+    let key = find();
+    if (!key) {
+      // Rotación de claves: un `kid` desconocido justifica recargar una vez.
+      await load();
+      key = find();
+    }
+    return key;
+  }
 
   const requireConfig = () => {
     if (!issuer) throw new Error('falta el emisor OIDC: configurá ATELIER_OIDC_ISSUER');
@@ -175,12 +253,20 @@ export function createNativeOidcClient({
     const verifier = createCodeVerifier();
     const challenge = createCodeChallenge(verifier);
     const state = crypto.randomBytes(24).toString('base64url');
+    // `nonce` liga el ID token a este intento de login (OIDC Core §3.1.2.1).
+    const nonce = nonceFactory();
 
     const server = http.createServer();
     const redirectUri = await new Promise((resolve, reject) => {
       server.once('error', reject);
       server.listen(redirectPort, '127.0.0.1', () => {
         const { port } = server.address();
+        if (port !== redirectPort) {
+          // Si el sistema devolvió otro puerto, el registro del proveedor ya no
+          // coincide: es mejor fallar que mandar un redirect_uri no registrado.
+          reject(new Error(`el puerto loopback ${redirectPort} está ocupado`));
+          return;
+        }
         resolve(`http://127.0.0.1:${port}/callback`);
       });
     });
@@ -191,6 +277,7 @@ export function createNativeOidcClient({
       url.searchParams.set('client_id', clientId);
       url.searchParams.set('redirect_uri', redirectUri);
       url.searchParams.set('scope', scopes);
+      url.searchParams.set('nonce', nonce);
       url.searchParams.set('state', state);
       url.searchParams.set('code_challenge', challenge);
       url.searchParams.set('code_challenge_method', 'S256');
@@ -240,7 +327,26 @@ export function createNativeOidcClient({
       if (typeof tokens.access_token !== 'string' || !tokens.access_token) {
         return { ok: false, error: 'token', detail: 'respuesta sin access_token' };
       }
-      return { ok: true, tokens, discovery: doc };
+
+      // El ID token se valida acá, contra el JWKS del emisor, con `aud` = este
+      // cliente y el `nonce` que mandamos. Si no hay ID token (el proveedor no
+      // concede `openid`), se avisa: la app no da por buena la sesión.
+      let identity = null;
+      if (typeof tokens.id_token === 'string' && tokens.id_token) {
+        const verified = await verifyJwt({
+          token: tokens.id_token,
+          keyFor,
+          issuer,
+          audience: clientId,
+          kind: 'id',
+        });
+        if (!verified.ok) return { ok: false, error: 'id_token', detail: verified.error };
+        if (verified.payload.nonce !== nonce) {
+          return { ok: false, error: 'id_token', detail: 'nonce no coincide' };
+        }
+        identity = { sub: verified.payload.sub, email: verified.payload.email, claims: verified.payload };
+      }
+      return { ok: true, tokens, identity, discovery: doc };
     } finally {
       server.close();
     }

@@ -49,8 +49,8 @@ const jwk = {
 };
 
 /** Firma un JWT RS256 como lo haría el proveedor. */
-function signJwt(payload, { key = privateKey, kid = KID, alg = 'RS256' } = {}) {
-  const header = base64url({ alg, typ: 'JWT', kid });
+function signJwt(payload, { key = privateKey, kid = KID, alg = 'RS256', typ = 'JWT' } = {}) {
+  const header = base64url({ alg, typ, kid });
   const body = base64url(payload);
   const signature = crypto.sign('sha256', Buffer.from(`${header}.${body}`), key);
   return `${header}.${body}.${signature.toString('base64url')}`;
@@ -70,6 +70,8 @@ beforeEach(() => {
   tokenEndpointCalls = [];
   receivedSecrets = [];
 });
+
+let pendingNonce = '';
 
 function startProvider({ tokenStatus = 200, omitPkceCheck = false } = {}) {
   return new Promise((resolve) => {
@@ -94,6 +96,13 @@ function startProvider({ tokenStatus = 200, omitPkceCheck = false } = {}) {
       }
       if (url.pathname === '/jwks.json') return json(200, { keys: [jwk] });
 
+      if (url.pathname === '/authorize') {
+        // El navegador simulado pasa por acá: se guarda el nonce que el cliente
+        // mandó para poder ligarlo al ID token, como hace un proveedor real.
+        pendingNonce = url.searchParams.get('nonce') || '';
+        return json(200, { ok: true });
+      }
+
       if (url.pathname === '/token') {
         let body = '';
         req.on('data', (chunk) => {
@@ -114,14 +123,35 @@ function startProvider({ tokenStatus = 200, omitPkceCheck = false } = {}) {
           if (params.get('redirect_uri') !== record.redirectUri) return json(400, { error: 'invalid_grant', detail: 'redirect' });
           record.used = true;
           if (tokenStatus !== 200) return json(tokenStatus, { error: 'server_error' });
-          const accessToken = signJwt({
+          // Access token: aud = rol de Postgres, typ de access. Es el que un
+          // servicio (el relay) acepta.
+          const accessToken = signJwt(
+            {
+              iss: self,
+              aud: 'authenticated',
+              sub: 'user-ana',
+              exp: Math.floor(Date.now() / 1000) + 3600,
+              client_id: CLIENT_ID,
+            },
+            { typ: 'at+jwt' },
+          );
+          // ID token: aud = este cliente y nonce del pedido. Dice quién es el
+          // usuario; no sirve para el relay.
+          const idToken = signJwt({
             iss: self,
             aud: CLIENT_ID,
             sub: 'user-ana',
+            email: 'ana@infinihon.test',
             exp: Math.floor(Date.now() / 1000) + 3600,
-            studios: ['st_canal1'],
+            nonce: record.nonce,
           });
-          return json(200, { access_token: accessToken, token_type: 'Bearer', expires_in: 3600, id_token: accessToken });
+          return json(200, {
+            access_token: accessToken,
+            token_type: 'Bearer',
+            expires_in: 3600,
+            id_token: idToken,
+            scope: params.get('scope') || '',
+          });
         });
         return undefined;
       }
@@ -139,7 +169,7 @@ function startProvider({ tokenStatus = 200, omitPkceCheck = false } = {}) {
  * Simula el navegador: recibe la URL de autorización, "autentica" al usuario y
  * hace el redirect con el código, presentando el mismo desafío PKCE.
  */
-function fakeBrowser({ tamperState = false, challengeOverride = '' } = {}) {
+function fakeBrowser({ tamperState = false, challengeOverride = '', nonceOverride = '' } = {}) {
   return async (authorizationUrl) => {
     const url = new URL(authorizationUrl);
     const redirect = url.searchParams.get('redirect_uri');
@@ -149,6 +179,7 @@ function fakeBrowser({ tamperState = false, challengeOverride = '' } = {}) {
     issuedCodes.set(code, {
       challenge: challengeOverride || challenge,
       redirectUri: redirect,
+      nonce: nonceOverride || url.searchParams.get('nonce') || pendingNonce,
       used: false,
     });
     const target = new URL(redirect);
@@ -207,13 +238,23 @@ test('sin emisor configurado no se inventa un login', async () => {
   assert.match(result.error, /emisor|client_id/);
 });
 
-test('login completo: PKCE, state y token', async () => {
-  const client = makeClient(fakeBrowser());
+test('login completo: PKCE, state, nonce y token', async () => {
+  const client = makeClient(fakeBrowser(), { nonceFactory: () => 'nonce-fijo-del-login' });
   const result = await client.login();
-  assert.equal(result.ok, true, result.error);
+  assert.equal(result.ok, true, `${result.error} ${JSON.stringify(result.detail)}`);
+  // El access token es para servicios: aud = rol, sin claims de negocio.
   const payload = decodeJwtPayload(result.tokens.access_token);
   assert.equal(payload.sub, 'user-ana');
-  assert.deepEqual(payload.studios, ['st_canal1']);
+  assert.equal(payload.aud, 'authenticated');
+  assert.equal(payload.client_id, CLIENT_ID);
+  // La lista de Studios NO viaja en el token: la lleva Atelier, no InfiniHon.
+  assert.equal('studios' in payload, false, 'el token no debe traer Studios');
+  // La identidad sale del ID token verificado (firma, aud = cliente, nonce).
+  assert.equal(result.identity.sub, 'user-ana');
+  assert.equal(result.identity.email, 'ana@infinihon.test');
+  // El nonce que se mandó es el que se exigió al volver: no se acepta un ID
+  // token emitido para otro intento de login (replay).
+  assert.equal(result.identity.claims.nonce, 'nonce-fijo-del-login');
   // Nunca se envió un client_secret: es un cliente público.
   assert.deepEqual(receivedSecrets, []);
   assert.ok(tokenEndpointCalls.every((call) => !('client_secret' in call)));
@@ -271,6 +312,66 @@ test('sin PKCE S256 el cliente se niega a seguir', async () => {
     await new Promise((resolve) => own.server.close(resolve));
     own.server.closeAllConnections?.();
   }
+});
+
+test('un ID token con otro nonce no abre sesión', async () => {
+  // El navegador entrega un código cuyo ID token trae un nonce distinto al que
+  // este intento de login generó: es un token replicado de otra sesión.
+  const client = makeClient(fakeBrowser({ nonceOverride: 'nonce-de-otra-sesion' }), {
+    nonceFactory: () => 'nonce-fijo-del-login',
+  });
+  const result = await client.login();
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'id_token');
+  assert.match(result.detail, /nonce/);
+});
+
+test('un ID token no sirve para el relay: otra audiencia y otro tipo', async () => {
+  const keyFor = () => publicKey;
+  const exp = Math.floor(Date.now() / 1000) + 600;
+
+  // El ID token que Field/Studio reciben del proveedor: aud = client_id.
+  const idToken = signJwt({ iss: ISSUER, aud: CLIENT_ID, sub: 'user-ana', exp });
+  // El relay exige aud = 'authenticated' (el rol de Postgres) y tipo access.
+  const asRelay = await verifyJwt({ token: idToken, keyFor, issuer: ISSUER, audience: 'authenticated' });
+  assert.equal(asRelay.ok, false);
+  assert.equal(asRelay.error, 'audiencia');
+
+  // Aunque alguien le pusiera la audiencia "correcta", sigue siendo un ID token
+  // por `typ`: se rechaza igual, sin depender de quién armó el JWT.
+  const idTyped = signJwt({ iss: ISSUER, aud: 'authenticated', sub: 'user-ana', exp, typ: 'JWT' });
+  const byKind = await verifyJwt({
+    token: idTyped,
+    keyFor,
+    issuer: ISSUER,
+    audience: 'authenticated',
+    kind: 'access',
+  });
+  assert.equal(byKind.ok, false);
+  assert.match(byKind.error, /tipo/);
+
+  // Y el access token sí pasa, pero solo como access token.
+  const accessToken = signJwt(
+    { iss: ISSUER, aud: 'authenticated', sub: 'user-ana', exp, client_id: CLIENT_ID },
+    { typ: 'at+jwt' },
+  );
+  const ok = await verifyJwt({
+    token: accessToken,
+    keyFor,
+    issuer: ISSUER,
+    audience: 'authenticated',
+    kind: 'access',
+  });
+  assert.equal(ok.ok, true);
+  const asId = await verifyJwt({ token: accessToken, keyFor, issuer: ISSUER, audience: CLIENT_ID, kind: 'id' });
+  assert.equal(asId.ok, false, 'un access token no debe valer como ID token');
+});
+
+test('un token sin vencimiento se rechaza', async () => {
+  const token = signJwt({ iss: ISSUER, aud: 'authenticated', sub: 'user-ana' });
+  const result = await verifyJwt({ token, keyFor: () => publicKey, issuer: ISSUER, audience: 'authenticated' });
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'sin vencimiento');
 });
 
 test('un JWT con firma inválida se rechaza', async () => {
