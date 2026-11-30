@@ -109,8 +109,21 @@ un cambio de borde tenue para indicar foco.
 
 No hay navegador en este entorno: Chromium no se puede descargar y sus
 dependencias del sistema no están. Las capturas se generan con
-[`scripts/render-capturas.mjs`](https://github.com/sarch-codelab/Atelier/blob/arena/b546bcd1-atelier/scripts/render-capturas.mjs)
+[`scripts/render-capturas.mjs`](https://github.com/sarch-codelab/Atelier-Studio/blob/arena/b546bcd1-atelier/scripts/render-capturas.mjs)
 usando **satori** (HTML+CSS flexbox → SVG) y **resvg** (SVG → PNG).
+
+Las cinco nuevas:
+
+| Archivo | Qué muestra |
+| --- | --- |
+| `docs/capturas/05-tema-verde.png` | Estudio completo en el tema nuevo, con monitores y PGM |
+| `docs/capturas/06-tokens.png` | La paleta con sus valores y el contraste medido |
+| `docs/capturas/07-mezclador.png` | Canales, `ALTO`/`SAT`, nombre largo y foco sobre el medidor |
+| `docs/capturas/08-ajustes.png` | Modal de ajustes con foco en campo, interruptor y botón cerrar |
+| `docs/capturas/09-transmision.png` | Fuera del aire / preparando / EN EL AIRE, botones, error largo |
+
+Las `01`–`04` son las capturas públicas del sitio y **siguen con el tema
+anterior**: sirven de referencia de la estructura, no del color.
 
 Lo importante: **la paleta no está copiada a mano**. El script lee
 `src/styles.css` y resuelve los tokens de verdad, así que si una captura se ve
@@ -124,8 +137,9 @@ Pero conviene ser exacto sobre lo que son:
 - puede diferir en detalles de medición de texto, sombras y bordes redondeados.
 
 **Lo que falta, y es requisito para fusionar**: abrir Studio en Electron y
-mirarlo. Estas capturas cubren cuatro pantallas —estudio, mezclador, ajustes y
-transmisión— y dentro de cada una los tres puntos que se pidieron revisar:
+mirarlo. Hay un PR abierto (`sarch-codelab/Atelier-Studio#2`) que no debe
+fusionarse hasta entonces. Entre las capturas y el programa real, los tres
+puntos que se pidieron revisar:
 
 | Punto | Dónde mirarlo |
 | --- | --- |
