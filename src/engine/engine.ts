@@ -82,8 +82,9 @@ class StudioEngine {
    * Saturación **real del master**: se enciende cuando una muestra entregada
    * tiene magnitud exactamente 1.0 (o más). No se apaga sola: un pico de 2 ms
    * no se ve mirando el medidor, así que queda enganchado hasta que el operador
-   * lo limpie. Es el único indicador que demuestra recorte; el resto de la
-   * escala es relativo.
+   * lo limpie. Indica que **hubo** una muestra al límite, no cuándo ni en qué
+   * canal: es un aviso de recorte probable, no una medición exacta. La
+   * ausencia tampoco lo descarta (se mira por ventanas).
    *
    * Ojo, y esto es intencionado: con el limitador encendido (umbral -3 dB,
    * 20:1) la salida no llega a 1.0, así que `SAT` normalmente **no** se

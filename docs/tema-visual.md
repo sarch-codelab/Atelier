@@ -75,8 +75,9 @@ y dos marcas de texto con significados distintos:
 - **`ALTO`** — la señal pasa el 70 % de la escala visual. Es una advertencia de
   mezcla, **no** una medición de calidad: la escala no está calibrada en dBFS.
 - **`SAT`** — el master entregó una muestra con magnitud 1.0 después del
-  limitador. Eso sí es recorte real. Es un botón: queda enganchado hasta que el
-  operador lo limpia, porque un pico de dos milisegundos no se ve mirando.
+  limitador. Es un **aviso de recorte probable**, no una prueba: no dice cuándo
+  (el latch queda encendido hasta que se limpia) ni dónde (está en el master,
+  después del limitador, así que no se puede atribuir a un canal).
 
 Antes la marca decía `CLIP` a partir del 92 % de la escala, **y era engañosa**:
 en esa cadena nada recortaba; el 92 % era solo el borde del dibujo. Se renombró.
@@ -84,11 +85,15 @@ en esa cadena nada recortaba; el 92 % era solo el borde del dibujo. Se renombró
 Dos límites que conviene tener escritos, porque el indicador tampoco puede
 prometer lo que no mide:
 
-1. **La ausencia de `SAT` no prueba ausencia de pico.** El detector se lee en
-   el bucle de dibujo (~cada 16 ms) sobre una ventana de 2048 muestras (~46 ms),
-   así que casi siempre hay solape; pero **si la ventana se oculta o se
-   minimiza, el bucle se detiene y la detección también**. La barra que se ve se
-   redibuja cada 110 ms; el detector no. Es una ayuda, no un certificado.
+1. **`SAT` tampoco es prueba de nada absoluto.** La ausencia no descarta un pico:
+   el detector se lee en el bucle de dibujo (~cada 16 ms) sobre una ventana de
+   2048 muestras (~46 ms), así que casi siempre hay solape, pero **si la ventana
+   se oculta o se minimiza el bucle se detiene y la detección con él**. La barra
+   visible se redibuja cada 110 ms; el detector no.
+   
+   Y la presencia no dice ni cuándo ni en qué canal. Se mantiene porque un aviso
+   aproximado es útil cuando se presenta como tal; presentarlo como medición
+   exacta sería el error que se corrigió con `CLIP`.
 2. **Con el limitador encendido (umbral −3 dB, 20:1) `SAT` normalmente no se
    enciende**, porque la salida no llega a 1.0. Eso es el limitador trabajando,
    no un fallo del indicador. Se enciende con el limitador apagado o desbordado.

@@ -424,7 +424,7 @@ function mixerSheet() {
   ];
   return h('div', { width: 1180, height: 740, boxSizing: 'border-box', display: 'flex', flexDirection: 'column', background: C.bg, color: C.text, fontFamily: 'UI', padding: 20, gap: 12 }, [
     txt('Mezclador — el medidor no miente', { fontSize: 18, fontWeight: 700 }),
-    txt('ALTO es advertencia de mezcla; SAT es lo único que demuestra recorte real', { fontSize: 11.5, color: C.muted }),
+    txt('ALTO avisa de mezcla; SAT avisa de recorte probable (no es una medición exacta)', { fontSize: 11.5, color: C.muted }),
     h('div', { display: 'flex', flexDirection: 'column', gap: 2, background: C.panel, border: `1px solid ${C.line}`, borderRadius: 8, padding: 12 }, [
       h('div', { display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 6 }, [
         micro('MEZCLADOR'), txt('4 canales + master', { fontSize: 9, color: C.faint }),
@@ -461,7 +461,7 @@ function mixerSheet() {
         ]),
         h('div', { display: 'flex', flexDirection: 'column', gap: 3, flex: 1 }, [
           txt('SAT', { fontSize: 9.5, fontWeight: 700, color: C.error }),
-          txt('El master entregó una muestra con magnitud 1.0 tras el limitador. Eso sí es recorte. Queda encendido hasta que se limpia.', { fontSize: 9.5, color: C.muted }),
+          txt('El master entregó una muestra al límite: recorte probable. No dice cuándo ni en qué canal; queda encendido hasta limpiarlo.', { fontSize: 9.5, color: C.muted }),
         ]),
         h('div', { display: 'flex', flexDirection: 'column', gap: 3, flex: 1 }, [
           txt('sin marca', { fontSize: 9.5, fontWeight: 700, color: C.ok }),

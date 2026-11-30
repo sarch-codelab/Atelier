@@ -27,13 +27,22 @@ import { useStore } from '../state/useStore';
  * se suaviza con el tiempo**, un corte breve puede no verse en un cuadro de
  * 110 ms: **la ausencia de marca no garantiza ausencia de pico**.
  *
- * ## Lo único que sí demuestra saturación
+ * ## `SAT`: sospecha de recorte, no prueba
  *
- * `SAT` se muestra cuando el master **entregó una muestra con magnitud
- * exactamente 1.0** (o más, si alguna vez la hubiera). Eso sí es recorte real:
- * el valor no puede representar nada mayor. Se enciende y queda encendido
- * (enganchado) hasta que el operador lo limpia, porque un pico de 2 ms es
- * justo lo que no se ve mirando el medidor.
+ * `SAT` se muestra cuando el master entregó **una muestra con magnitud 1.0**.
+ * Eso no puede ser otra cosa que recorte en ese instante: el valor no
+ * representa nada mayor. Pero conviene ser exacto con lo que **no** dice:
+ *
+ *  - mira una ventana de tiempo; un pico entre dos ventanas no se ve, así que
+ *    **la ausencia de `SAT` no descarta saturación**;
+ *  - no dice **cuándo** ocurrió: el latch se queda encendido hasta que el
+ *    operador lo limpia, y a partir de ahí es un «hubo», no un «hay»;
+ *  - no dice **dónde**: el detector está en el master, después del limitador;
+ *    si se enciende, el recorte está en la suma, no se puede atribuir a un
+ *    canal.
+ *
+ * Por eso la etiqueta se presenta como aviso y no como certificado. Un medidor
+ * que promete exactitud que no tiene se termina ignorando.
  */
 function Meter({ level, saturated, onClear }: { level: number; saturated: boolean; onClear?: () => void }) {
   const percent = Math.min(100, Math.round(level * 140));
@@ -60,7 +69,7 @@ function Meter({ level, saturated, onClear }: { level: number; saturated: boolea
           type="button"
           className="meter-tag is-sat"
           onClick={onClear}
-          title="El master saturó. Click para limpiar el indicador."
+          title="El master entregó una muestra al límite en algún momento. Es un aviso, no una medición: no dice cuándo ni en qué canal. Click para limpiar."
         >
           SAT
         </button>
@@ -154,9 +163,10 @@ export function Mixer() {
       </div>
 
       <p className="hint">
-        <strong>ALTO</strong> es una advertencia de mezcla (mucha señal en la escala, que no está calibrada en
-        dBFS). <strong>SAT</strong> es lo único que demuestra recorte real: el master entregó una muestra al
-        límite. Queda encendido hasta que lo limpies, para que no se pierda un pico breve.
+        <strong>ALTO</strong> es una advertencia de mezcla (mucha señal en una escala que no está calibrada en
+        dBFS). <strong>SAT</strong> avisa de un recorte <em>probable</em>: vio una muestra al límite en el master.
+        No dice cuándo ni en qué canal, y no verlo no descarta un pico entre ventanas. Queda encendido hasta que
+        lo limpies, para que un pico breve no se pierda de vista.
       </p>
     </div>
   );
