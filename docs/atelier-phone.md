@@ -562,18 +562,24 @@ portar a React/Vite.
 ### Probado en esta sesión
 - Protocolo y seguridad: códigos, TTL, un solo uso, intentos por IP, anulación,
   tokens de QR, validación de mensajes, ICE, estados, tally (25 pruebas).
-- Servidor real: HTTP, WebSocket, vinculación, reconexión con `resume`,
-  revocación, `bye`, cupo, cierre y liberación de puertos (19 pruebas).
+- Servidor real: HTTP, WebSocket, vinculación, reconexión con `resume` y
+  reaplicación del tally, revocación, `bye`, cupo, enlace en uso, cierre y
+  liberación de puertos (23 pruebas).
 - Receptor: oferta `recvonly`, answer, pistas al motor, estados, reintentos,
   reinicio conservando el stream, métricas con `getStats` normalizado, `resume`
   sin renegociar y detección de cuadros congelados (10 pruebas).
 - Relay WSS opcional: relevo real de mensajes, token y origen (2 pruebas).
 - Origen y relay del WebSocket: un origen ajeno se rechaza con 403, el de la app
   pasa, y con `relaySecret` el socket remoto exige `?rt=` mientras la página
-  local entra sin token (2 pruebas).
+  local entra sin token.
 - Servicio: configuración, QR SVG, TURN temporal, privacidad de secretos,
   arranque idempotente y token de relay fuera del QR (9 pruebas).
 - Compilación: `npm run typecheck` y `npm run build` sin errores.
+- Integración app↔servidor↔receptor: un flujo con WebSocket real, servicio y
+  receptor con `RTCPeerConnection` simulado pasó por vinculación, oferta,
+  respuesta, pistas, tally encendido/apagado, caída, `resume`, revocación y
+  cierre de sesión. El script fue temporal y se retiró al terminar; lo que
+  quedó como prueba permanente son las cuatro suites más el relay.
 - Servidor independiente: `node scripts/phone-server.mjs` arranca, genera
   código y atiende `/phone`, `/health` y `/api/pair`.
 
