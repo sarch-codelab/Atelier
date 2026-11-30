@@ -318,6 +318,7 @@ const identity = createIdentitySurface({
   urlTicket: gateFlags.urlTicket,
   devTicketEndpoint: gateFlags.devTicketEndpoint,
   devAllowedStudios: gateFlags.devAllowedStudios,
+  authResponse: gateFlags.authResponse,
   trustedProxies: gateFlags.trustedProxies,
   log,
   onKick: (socketId, code, reason) => {
@@ -651,13 +652,19 @@ wss.on('connection', (ws, req) => {
       if (!decision.ok) {
         // 'autenticado' = la trama `auth` hizo su trabajo; el resto se
         // descarta (no se reenvía) y los mensajes siguientes ya pasan.
+        if (decision.reason === 'autenticado') {
+          ws.atelierAccount = ws.atelierGate.identity;
+          // Una sola confirmación, y solo si la bandera la pide. No viaja ni el
+          // ticket ni el nonce ni nada que el cliente haya podido elegir.
+          if (identity.authResponse) send(ws, identity.authenticatedMessage());
+          return;
+        }
         if (decision.reason === 'cerrado' || decision.reason === 'flood' || decision.reason === 'ticket') {
           const code = ws.atelierGate.closed ? lastGateCode(ws.atelierGate) : CLOSE_GATE_UNAUTHORIZED;
           closeSocket(ws, code, 'compuerta: ' + decision.reason);
         }
         return;
       }
-      ws.atelierAccount = ws.atelierGate.identity;
       raw = JSON.stringify(decision.message);
     }
     if (isBinary || raw.length > MAX_FRAME_BYTES) {

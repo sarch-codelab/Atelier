@@ -60,27 +60,30 @@ descarta; no se guarda para después.
 
 ## 3. Respuesta de autenticación
 
-**Hoy no existe.** El relay autentica en silencio y el cliente lo deduce por el
-siguiente mensaje que funciona. Eso es malo para un cliente real: no hay forma
-de distinguir «autenticado y esperando» de «el relay no me escuchó».
-
-**Propuesta**: el relay responde, en el mismo socket, inmediatamente después del
-canje:
+Implementada del lado del relay, detrás de `ATELIER_AUTH_RESPONSE` (apagada por
+defecto). Tras un canje válido llega **una sola** respuesta:
 
 ```json
-{ "v": 2, "type": "authenticated", "sessionId": "<id de la sesión de Atelier>",
-  "studioId": "<el del ticket>", "expiresIn": 3600 }
+{ "v": 2, "type": "authenticated" }
 ```
 
-Propiedades:
+**Y no lleva nada más.** En particular:
 
-- `studioId` es **el del ticket**. Si el cliente pidió otro, no aparece otro.
-- No lleva ni el ticket ni el nonce: el cliente ya los tiene y nadie los repite.
-- El cliente **no** puede elegir `sessionId` ni `studioId`: los pone el relay.
+- **no lleva `sessionId`**: el endpoint provisional acepta un `sessionId` del
+  cliente sin haber demostrado que exista una sesión validada. Devolverlo haría
+  que un dato del cliente pareciera confirmado por el servidor;
+- **no lleva `expiresIn`**: no hay sesión real que dure nada todavía, así que
+  prometer `3600` sería inventar;
+- no lleva `accountId`, ni `studioId`, ni el ticket, ni el nonce.
 
-**Esto no está implementado.** Hoy la compuerta no envía nada al autenticar. Es
-la primera cosa del contrato que hay que añadir del lado del relay, y es fácil:
-una línea en `authenticate()`.
+Llega **solo** tras un canje correcto: ni con ticket inválido, ni con nonce
+incorrecto, ni reusando un ticket. Está probado con WebSockets reales, incluida
+una prueba que falla si se agrega cualquiera de esos campos.
+
+Cuando exista `POST /atelier/session`, la confirmación podrá llevar el
+`sessionId` **emitido por el servidor** y su vencimiento real. Hasta entonces
+dice solo lo que el ticket prueba: **esta conexión está autorizada para el
+Studio del ticket**.
 
 ## 4. Selección de Studio
 
@@ -197,13 +200,17 @@ decisión. Queda anotado como pendiente con prioridad, no como resuelto.
 
 | Falta | Dónde |
 | --- | --- |
-| mensaje `authenticated` | §3 — no implementado |
+| mensaje `authenticated` | §3 — **hecho**, con la bandera `ATELIER_AUTH_RESPONSE` |
 | `GET /atelier/studios` | §4 — no existe |
 | endpoint de reconexión (`issueForSession`) | §5 — la función existe, el endpoint no |
 | validación real del access token | el endpoint usa el secreto de desarrollo |
 | consulta de correo verificado | `policy.mjs` existe, la consulta no |
 
 ## 9. Lo que hay que decidir antes de escribir código en Field
+
+> El arreglo de salas para los dos clientes (leer `#pt=`, mandar `room`,
+> conservarlo al reconectar) está en [`salas-y-qr.md`](salas-y-qr.md), y va
+> **antes** que este contrato.
 
 1. **Primero el enlace de salas de §0.** ¿Se arregla con `room` en el `hello`
    (cambio mínimo) o con un `hello` que no lleve sala y la tome del ticket

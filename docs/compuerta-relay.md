@@ -11,6 +11,9 @@
 | `ATELIER_ACCOUNT_GATE=1` o `--account-gate` | enciende el protocolo de cuentas en `/account` | **apagada** |
 | `ATELIER_ACCOUNT_URL_TICKET=1` o `--account-url-ticket` | permite leer el ticket de la URL | **apagada** |
 | `ATELIER_TRUSTED_PROXIES` | IPs o CIDR de proxies de confianza | vacío |
+| `ATELIER_DEV_TICKET_ENDPOINT=1` | habilita `POST /atelier/ticket`, **provisional** | **apagada** |
+| `ATELIER_DEV_STUDIOS` | Studios que la cuenta de desarrollo puede usar | vacío |
+| `ATELIER_AUTH_RESPONSE=1` | contesta `{v:2,type:'authenticated'}` tras el canje | **apagada** |
 
 Solo `1` enciende: `true`, `yes` u `0` **no**. Es a propósito: una variable mal
 escrita no debe abrir una puerta.
@@ -128,6 +131,13 @@ Estas cuatro cosas **no** están hechas. Ninguna prueba local las reemplaza.
   [`contrato-field.md`](contrato-field.md) §0.
 - Un socket sin credencial entra hoy a la sala pública y el host recibe
   `phone-joined`. Medido, no supuesto.
+
+### La confirmación `authenticated`
+- Hecha, con su bandera. No lleva `sessionId` ni `expiresIn` a propósito: el
+  endpoint provisional acepta un `sessionId` del cliente sin demostrar que la
+  sesión exista, y no hay sesión real cuya duración prometer.
+- Cuando exista `POST /atelier/session`, se podrá añadir el `sessionId` del
+  servidor y su vencimiento.
 
 ### InfiniHon real
 - No hay staging. No hay `client_id` definitivos, ni redirect decidido.

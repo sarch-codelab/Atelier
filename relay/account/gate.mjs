@@ -186,7 +186,12 @@ export function openGate({
    * Procesa un mensaje del cliente. Antes de autenticar **no** devuelve el
    * mensaje: lo cuenta, lo descarta y, si corresponde, cierra.
    *
-   * @returns {{ok: true, message: object} | {ok: false, reason: string}}
+   * @returns {{ok: true, message: object} |
+   *           {ok: false, reason: 'autenticado', identity: object} |
+   *           {ok: false, reason: string}}
+   *   La rama 'autenticado' lleva la identidad **solo para que el servidor pueda
+   *   confirmarla**; no es un mensaje para reenviar al cliente y no sale de acá
+   *   hacia la red sin que el servidor lo decida.
    */
   function handle(raw) {
     if (closed) return { ok: false, reason: 'cerrado' };
@@ -214,8 +219,10 @@ export function openGate({
     const result = authenticate(ticket, String(message.connectionNonce ?? ''));
     if (!result) return { ok: false, reason: 'ticket' };
     // El mensaje de `auth` **no** se reenvía al manejo normal: ya hizo su
-    // trabajo y no debe llegar a la capa de sesiones.
-    return { ok: false, reason: 'autenticado' };
+    // trabajo y no debe llegar a la capa de sesiones. La identidad va en el
+    // resultado para que el servidor pueda contestar `authenticated` sin volver
+    // a consultar el almacén.
+    return { ok: false, reason: 'autenticado', identity: { ...identity } };
   }
 
   return {

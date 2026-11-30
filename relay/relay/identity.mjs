@@ -57,6 +57,29 @@
  * enciende**: cuando exista la validación real del access token, el endpoint
  * deja de ser provisional y esta bandera desaparece.
  *
+ * ## La confirmación `authenticated`
+ *
+ * Tras un canje válido, el relay contesta **una** vez:
+ *
+ * ```json
+ * { "v": 2, "type": "authenticated" }
+ * ```
+ *
+ * **No lleva `sessionId` y no lleva `expiresIn`.** El endpoint provisional
+ * acepta un `sessionId` desde el cliente sin haber demostrado que exista una
+ * sesión validada; devolverlo haría que un valor elegido por el cliente
+ * pareciera confirmado por el servidor. Y una duración («3600») sería inventada
+ * mientras no haya sesión real que dure algo.
+ *
+ * Cuando exista `POST /atelier/session`, la respuesta podrá llevar
+ * `sessionId` **emitido por el servidor** y su vencimiento real. Hasta entonces
+ * la confirmación dice solo lo que el ticket prueba: **esta conexión está
+ * autorizada para este Studio**. El `studioId` tampoco viaja: el cliente ya lo
+ * pidió y repetirlo no aporta nada verificable.
+ *
+ * Se envía **solo** tras un canje válido: ni con ticket inválido, ni con nonce
+ * incorrecto, ni en la vía URL.
+ *
  * Y lo que el endpoint **no** acepta: ni `accountId` ni `studioId` elegidos por
  * el cliente como autoridad. El `studioId` tiene que ser un Studio que la cuenta
  * del llamador tenga permitido; hoy, en modo desarrollo, la única cuenta es la
@@ -83,6 +106,8 @@ export function createIdentitySurface({
   urlTicket = false,
   /** Habilita `POST /atelier/ticket`. Apagada; solo para pruebas. */
   devTicketEndpoint = false,
+  /** Contesta `authenticated` tras el canje. Apagada por defecto. */
+  authResponse = false,
   /**
    * Studios que la cuenta del secreto de desarrollo puede usar. En modo
    * desarrollo la cuenta es `dev` y solo puede entrar a las salas de esta
@@ -191,10 +216,20 @@ export function createIdentitySurface({
     return false;
   }
 
+  /**
+   * La confirmación mínima. **No lleva secretos**: ni ticket, ni nonce, ni
+   * `sessionId`, ni el token del llamador. Solo el tipo y el protocolo.
+   */
+  function authenticatedMessage() {
+    return { v: AUTH_PROTOCOL, type: 'authenticated' };
+  }
+
   return {
     enabled,
     urlTicket,
     devTicketEndpoint,
+    authResponse,
+    authenticatedMessage,
     canUseStudio,
     accountPath,
     admit,
@@ -215,6 +250,13 @@ export function createIdentitySurface({
   };
 }
 
+/**
+ * Versión del protocolo de la confirmación. Se queda en 2 a propósito: el
+ * `hello` de hoy es `v:1` y no queremos que un cliente viejo lo confunda con
+ * una trama de señalización.
+ */
+export const AUTH_PROTOCOL = 2;
+
 /** La única cuenta que existe hoy: la del secreto de desarrollo. */
 export const DEV_ACCOUNT_ID = 'dev';
 
@@ -226,6 +268,7 @@ export function readGateFlags({ env = process.env, args = [] } = {}) {
     enabled: envOn('ATELIER_ACCOUNT_GATE') || hasFlag('account-gate'),
     urlTicket: envOn('ATELIER_ACCOUNT_URL_TICKET') || hasFlag('account-url-ticket'),
     devTicketEndpoint: envOn('ATELIER_DEV_TICKET_ENDPOINT') || hasFlag('dev-ticket-endpoint'),
+    authResponse: envOn('ATELIER_AUTH_RESPONSE') || hasFlag('auth-response'),
     devAllowedStudios: String(env.ATELIER_DEV_STUDIOS || '')
       .split(',')
       .map((item) => item.trim())
