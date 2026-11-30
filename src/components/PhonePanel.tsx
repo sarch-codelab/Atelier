@@ -115,6 +115,7 @@ export function PhonePanel() {
       publicSignalUrl: info.publicSignalUrl,
       appUrl: info.appUrl,
       turn: info.turn,
+      relay: info.relay,
       warnings: info.warnings,
       links: info.links,
     });
@@ -246,6 +247,15 @@ export function PhonePanel() {
         Atelier Phone recibe cámara y micrófono por WebRTC. La PC es la que llama: el teléfono solo recibe la oferta y
         responde. La vinculación usa un código de un solo uso (5 minutos) y una sesión temporal que se puede cortar acá.
       </p>
+      {phone.relay?.enabled && (
+        <p className={`hint ${phone.relay.connected ? '' : 'warn'}`}>
+          {phone.relay.connected
+            ? `Fuera de la LAN listo: los teléfonos en 4G u otra WiFi pueden vincularse${
+                phone.relay.phones ? ` (${phone.relay.phones} conectado${phone.relay.phones === 1 ? '' : 's'})` : ''
+              }.`
+            : `Conectando con el servicio de relay${phone.relay.attempts ? ` (intento ${phone.relay.attempts})` : ''}… Los teléfonos de la LAN funcionan igual.`}
+        </p>
+      )}
       {phone.warnings.map((warning) => (
         <p key={warning} className="hint warn">
           {warning}

@@ -1,0 +1,70 @@
+# Relay y TURN de ATELIER Phone en un solo servidor.
+#
+# Por qué un VPS y no serverless: el relay mantiene WebSockets abiertos durante
+# toda la emisión y TURN reenvía el video. Un servicio que se apaga a los
+# segundos no sirve. Un servidor de 2 vCPU / 2 GB aguanta decenas de teléfonos
+# y es lo único que hay que contratar; el operador final no configura nada.
+#
+# Puesta en marcha (una vez):
+#   1. copiar `.env.example` a `.env` y rellenar los secretos;
+#   2. apuntar `relay.atelier.tv` al servidor (registro A);
+#   3. `docker compose up -d`;
+#   4. `node scripts/embed-phone-config.mjs ...` y `npm run pack`.
+
+services:
+  relay:
+    image: node:22-alpine
+    restart: unless-stopped
+    working_dir: /app
+    # Se monta el relay tal cual vive en el repo: no hay copia que se desfase.
+    volumes:
+      - ../../scripts/relay-server.mjs:/app/relay-server.mjs:ro
+      - relay-node-modules:/app/node_modules
+    command: >
+      sh -c "npm install --omit=dev --no-audit --no-fund ws@8 &&
+             node relay-server.mjs --host 0.0.0.0 --port 8787
+             --origin ${PHONE_ALLOWED_ORIGINS:-https://atelier-graphics.vercel.app}"
+    environment:
+      PHONE_RELAY_SECRET: ${PHONE_RELAY_SECRET:?falta PHONE_RELAY_SECRET}
+      PHONE_ALLOWED_ORIGINS: ${PHONE_ALLOWED_ORIGINS:-https://atelier-graphics.vercel.app}
+    ports:
+      - "127.0.0.1:8787:8787"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8787/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  turn:
+    image: coturn/coturn:4.6-alpine
+    restart: unless-stopped
+    network_mode: host
+    command: >
+      -n --log-file=stdout --lt-cred-mech --fingerprint
+      --realm=${TURN_REALM:-atelier.tv}
+      --use-auth-secret --static-auth-secret=${TURN_SECRET:?falta TURN_SECRET}
+      --min-port=49160 --max-port=49200
+      --no-multicast-peers --no-cli --no-tlsv1 --no-tlsv1_1
+      --listening-port=3478
+      ${TURN_EXTRA_ARGS:-}
+    volumes:
+      - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
+
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - relay
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  relay-node-modules:
+  caddy-data:
+  caddy-config:

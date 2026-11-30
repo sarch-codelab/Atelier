@@ -1,0 +1,19 @@
+# TLS automático (Let's Encrypt) delante del relay. Cambiar el dominio acá y en
+# `--relay wss://<dominio>/relay` al generar el paquete.
+relay.atelier.tv {
+	encode zstd gzip
+
+	# El relay hace su propio control de origen; el proxy no lo pisa.
+	@websocket {
+		header Connection *Upgrade*
+		header Upgrade websocket
+	}
+	reverse_proxy @websocket relay:8787
+
+	# Salud para el monitor.
+	handle /healthz {
+		reverse_proxy relay:8787
+	}
+
+	respond "ATELIER Phone relay" 200
+}

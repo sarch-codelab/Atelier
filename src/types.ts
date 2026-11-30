@@ -152,6 +152,8 @@ export interface PhoneState {
   publicSignalUrl: string;
   appUrl: string;
   turn: boolean;
+  /** Túnel público para teléfonos fuera de la LAN (viene embebido). */
+  relay?: PhoneRelayInfo;
   warnings: string[];
   links: PhoneLink[];
   error: string | null;
@@ -325,7 +327,24 @@ export interface PhoneInfo {
   links: PhoneLink[];
   iceServers: PhoneIceServerInfo[];
   turn: boolean;
+  /** Túnel público: lo que permite vincular un teléfono en otra red. */
+  relay?: PhoneRelayInfo;
   warnings: string[];
+}
+
+/**
+ * Estado del relay embebido. No expone secretos: solo si está configurado,
+ * si la PC logró conectarse y cuántos teléfonos remotos hay.
+ */
+export interface PhoneRelayInfo {
+  enabled: boolean;
+  connected?: boolean;
+  url?: string;
+  secured?: boolean;
+  attempts?: number;
+  connectedAt?: number;
+  phones?: number;
+  lastError?: string;
 }
 
 export interface PhonePairing {

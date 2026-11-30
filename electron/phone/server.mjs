@@ -24,6 +24,7 @@ import https from 'node:https';
 
 import { WebSocket, WebSocketServer } from 'ws';
 
+import { createRelayBridge } from './relay-bridge.mjs';
 import {
   PROTOCOL_VERSION,
   buildPairingUrl,
@@ -122,12 +123,22 @@ export class PhoneSignalingServer {
     );
     this.pairingTtlMs = options.pairingTtlMs ?? 5 * 60_000;
     this.graceMs = options.graceMs ?? 60_000;
-    this.maxLinks = options.maxLinks ?? 4;
+    // Cupo de teléfonos simultáneos por PC. Doce cubre un noticiero con varias
+    // cámaras y móviles; el límite real es el ancho de banda de subida.
+    this.maxLinks = options.maxLinks ?? 12;
     this.iceServers = Array.isArray(options.iceServers) ? sanitizeIceServers(options.iceServers) : [];
     this.iceProvider = typeof options.iceProvider === 'function' ? options.iceProvider : null;
     this.autoRevokeMs = Math.max(5 * 60_000, this.graceMs * 5);
     this.sweepIntervalMs = options.sweepIntervalMs ?? 2000;
     this.autoTick = options.autoTick !== false;
+    /**
+     * Relay público opcional. Si viene configurado, la PC abre una conexión
+     * saliente y los teléfonos pueden vincularse desde cualquier red (4G, otra
+     * WiFi) sin abrir puertos. La señalización viaja por ahí; el video sigue
+     * siendo WebRTC (P2P o TURN). Sin esto, todo funciona solo en la LAN.
+     */
+    this.relay = options.relay && options.relay.url && options.relay.secret ? options.relay : null;
+    this.bridge = null;
 
     this.httpServer = null;
     this.wss = null;
@@ -205,6 +216,7 @@ export class PhoneSignalingServer {
           this.heartbeat.unref?.();
         }
         this.logger('info', `Atelier Phone escuchando en el puerto ${this.port}${this.tls ? ' (WSS)' : ''}`);
+        this.startBridge();
         resolve({ ok: true, port: this.port, secure: !!this.tls });
       };
       server.once('error', onListenError);
@@ -220,8 +232,9 @@ export class PhoneSignalingServer {
     });
   }
 
-  /** Cierra todo: teléfonos, códigos y puerto. */
+  /** Cierra todo: teléfonos, códigos, relay y puerto. */
   async stop(reason = 'servicio detenido') {
+    this.stopBridge(reason);
     if (this.sweeper) clearInterval(this.sweeper);
     if (this.heartbeat) clearInterval(this.heartbeat);
     this.sweeper = null;
@@ -244,11 +257,6 @@ export class PhoneSignalingServer {
     }
     this.port = 0;
     this.logger('info', 'Atelier Phone detenido');
-    // Permite que cada prueba levante un servidor nuevo sin dejar puertos vivos.
-    if (this.sweeper) clearInterval(this.sweeper);
-    if (this.heartbeat) clearInterval(this.heartbeat);
-    this.sweeper = null;
-    this.heartbeat = null;
     return { ok: true };
   }
 
@@ -621,6 +629,8 @@ export class PhoneSignalingServer {
         peer: hello.device,
         pairingCode: attempt.pairing.code,
       });
+      // Se recuerda el camino: el operador ve si el teléfono está fuera de la LAN.
+      link.remote = !!conn.remote;
       this.logger(
         'ok',
         `Teléfono vinculado con el código ${maskCode(attempt.pairing.code)}${hello.device?.name ? ` · ${hello.device.name}` : ''}`,
@@ -882,6 +892,79 @@ export class PhoneSignalingServer {
     this.emitLinks();
   }
 
+  /* ---------------------------------------------------------------- */
+  /* Relay público (teléfonos fuera de la LAN)                         */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * Abre el túnel saliente hacia el relay. Es lo que permite que un teléfono
+   * en 4G vincule sin abrir puertos. Si falla, la LAN sigue funcionando.
+   */
+  startBridge() {
+    if (this.bridge || !this.relay) return this.bridgeStatus();
+    this.bridge = createRelayBridge({
+      url: this.relay.url,
+      secret: this.relay.secret,
+      room: this.relay.room,
+      logger: this.logger,
+      onRemoteOpen: (remote) => this.attachRemote(remote),
+    });
+    this.bridge.start();
+    return this.bridgeStatus();
+  }
+
+  stopBridge(reason = 'servicio detenido') {
+    if (!this.bridge) return;
+    this.bridge.stop(reason);
+    this.bridge = null;
+  }
+
+  /**
+   * Registra un teléfono que llegó por el relay como una conexión más.
+   *
+   * El `RelaySocket` ya se comporta como un WebSocket (emite `message` y
+   * `close`), así que acá solo se replica el envoltorio de `onConnection`:
+   * mismo temporizador de hello, mismo manejo de mensajes y de cierre. Nada del
+   * resto del servidor distingue una conexión remota de una local, y eso
+   * incluye los límites por IP y el cierre por inactividad.
+   */
+  attachRemote(remote) {
+    const conn = {
+      ws: remote.ws,
+      // Sin IP real: todos los remotos comparten la puerta del relay. El
+      // verdadero control de acceso es el código de un solo uso.
+      ip: remote.ip || 'relay',
+      secure: true,
+      linkId: null,
+      hello: false,
+      alive: true,
+      connectedAt: this.now(),
+      remote: true,
+      channel: remote.channel || '',
+      helloTimer: setTimeout(() => {
+        if (!conn.hello) close(remote.ws, CLOSE.UNAUTHORIZED, 'sin hello');
+      }, 10_000),
+    };
+    conn.helloTimer.unref?.();
+    this.connections.add(conn);
+
+    remote.ws.on('message', (data) => {
+      conn.alive = true;
+      this.handleMessage(conn, data);
+    });
+    remote.ws.on('close', () => this.handleClose(conn));
+    remote.ws.on('error', () => this.handleClose(conn));
+    this.logger('info', 'Atelier Phone: teléfono remoto listo para vincularse');
+    return conn;
+  }
+
+  /** Estado del túnel, para la interfaz (sin exponer el secreto). */
+  bridgeStatus() {
+    if (!this.relay) return { enabled: false };
+    if (!this.bridge) return { enabled: false, url: this.relay.url };
+    return this.bridge.status();
+  }
+
   /** Estado completo para la interfaz (sin tokens). */
   status() {
     return {
@@ -893,6 +976,7 @@ export class PhoneSignalingServer {
       links: this.listLinks(),
       pairings: this.pairings.size(),
       origin: this.extraOrigins.size ? [...this.extraOrigins] : [],
+      relay: this.bridgeStatus(),
     };
   }
 }

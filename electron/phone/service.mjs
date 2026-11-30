@@ -153,6 +153,12 @@ export class PhoneService {
         ? [normalizeAppUrl(config.appUrl), 'https://atelier-graphics.vercel.app']
         : ['https://atelier-graphics.vercel.app'],
       relaySecret: config.relaySecret,
+      // Túnel saliente: lo que permite que un teléfono en 4G vincule sin abrir
+      // puertos. Viene configurado de fábrica dentro del paquete.
+      relay:
+        config.relayUrl && config.hostSecret
+          ? { url: config.relayUrl, secret: config.hostSecret, room: config.relayRoom }
+          : null,
     };
   }
 
@@ -231,10 +237,18 @@ export class PhoneService {
     return lanAddresses().map((address) => `${protocol}://${address}:${server.port}/phone`);
   }
 
+  /**
+   * URL que se escribe en el QR.
+   *
+   * Si el paquete trae relay, el teléfono entra por ahí siempre: funciona en la
+   * LAN y también fuera de ella, con una sola experiencia y un solo QR. La LAN
+   * directa queda como respaldo (`localUrls`) para redes sin internet.
+   */
   signalUrlForPhone() {
     const config = this.config();
     const server = this.server;
     if (!server) return '';
+    if (config.relayUrl && config.hostSecret) return config.relayUrl;
     if (config.publicSignalUrl) {
       // El token de relay lo agrega el proxy, nunca la URL del QR: si viajara
       // al teléfono, cualquiera podría saltarse el proxy.
@@ -265,7 +279,7 @@ export class PhoneService {
         'La app del teléfono está en HTTPS y la señalización es ws:// local: el navegador la bloqueará. Configurá un servicio de señalización con WSS (relé) o abrí la página /phone desde la PC por HTTPS.',
       );
     }
-    if (!config.publicSignalUrl) {
+    if (!config.publicSignalUrl && !(config.relayUrl && config.hostSecret)) {
       warnings.push(
         'La señalización es local (LAN). Para reporteros fuera del estudio configurá un servicio público WSS y, si hace falta, TURN.',
       );
@@ -472,6 +486,9 @@ export class PhoneService {
         hasCredential: !!entry.credential,
       })),
       turn: hasTurnServer(this.effectiveIceServers()),
+      // Estado del túnel público: lo que la interfaz muestra como «fuera de la
+      // LAN listo». Nunca incluye el secreto del host.
+      relay: server ? server.bridgeStatus() : { enabled: false },
       warnings: this.warnings(),
     };
   }

@@ -24,6 +24,7 @@ export const INITIAL_PHONE_STATE: PhoneState = {
   publicSignalUrl: '',
   appUrl: '',
   turn: false,
+  relay: { enabled: false },
   warnings: [],
   links: [],
   error: null,

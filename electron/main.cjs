@@ -864,8 +864,11 @@ ipcMain.handle('phone:config', async () => {
   delete safe.turnSecret;
   delete safe.tlsKey;
   delete safe.relaySecret;
-  // Solo se informa si hay secreto de relay configurado, nunca su valor.
-  safe.relayConfigured = !!config.relaySecret;
+  // Secreto del túnel público (el que viene embebido en el paquete): tampoco
+  // sale del proceso principal.
+  delete safe.hostSecret;
+  // Solo se informa si hay secreto configurado, nunca su valor.
+  safe.relayConfigured = !!(config.relaySecret || config.hostSecret);
   return { config: safe, info: service.info() };
 });
 

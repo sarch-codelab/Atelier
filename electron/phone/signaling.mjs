@@ -12,6 +12,8 @@
 
 import crypto from 'node:crypto';
 
+import { embeddedPhoneConfig } from './embedded.mjs';
+
 export const PROTOCOL_VERSION = 1;
 
 /** Estados públicos del enlace. Son los mismos que ve Atelier Phone. */
@@ -627,6 +629,8 @@ export function publicLink(link, at = Date.now()) {
     ws: !!link.ws,
     everConnected: !!link.everConnected,
     attached: !!link.attached,
+    // `remote`: llegó por el relay (fuera de la LAN); `null` si es local.
+    remote: link.remote === true,
     pgm: { onAir: link.pgm.onAir === true, scene: link.pgm.scene || '' },
     peer: link.peer ? { ...link.peer } : null,
     metrics: link.metrics ? { ...link.metrics } : null,
@@ -716,6 +720,30 @@ export function normalizePublicSignalUrl(input) {
   return url.toString().replace(/\/$/, '');
 }
 
+/**
+ * Normaliza la URL del relay (`wss://host/relay`). Acepta `https://` como
+ * atajo, garantiza la ruta `/relay` y exige TLS si la URL es pública: el
+ * secreto del host viaja en una cabecera y no debe salir en claro.
+ */
+export function normalizeRelayUrl(input) {
+  if (typeof input !== 'string' || !input.trim()) return '';
+  let url;
+  try {
+    url = new URL(input.trim());
+  } catch {
+    return '';
+  }
+  if (url.protocol === 'https:') url.protocol = 'wss:';
+  else if (url.protocol === 'http:') url.protocol = 'ws:';
+  else if (url.protocol !== 'wss:' && url.protocol !== 'ws:') return '';
+  // `ws://` solo se tolera en loopback (desarrollo y pruebas).
+  if (url.protocol === 'ws:' && !/^(127\.0\.0\.1|localhost|\[::1\])$/i.test(url.hostname)) return '';
+  if (!url.pathname || url.pathname === '/') url.pathname = '/relay';
+  url.hash = '';
+  url.search = '';
+  return url.toString().replace(/\/$/, '');
+}
+
 export function normalizeAppUrl(input) {
   if (typeof input !== 'string' || !input.trim()) return '';
   try {
@@ -755,13 +783,26 @@ export function shouldForwardPgm(link, requestedOnAir, wsOpen) {
  */
 export function defaultPhoneConfig(options = {}) {
   const ttlMs = options.ttlMs ?? 5 * 60_000;
+  // Si el paquete trae relay embebido, el valor de fábrica ya lo incluye: el
+  // usuario no configura nada y el QR remoto funciona desde el primer arranque.
+  const embedded = options.embedded ?? embeddedPhoneConfig();
   return {
     version: 1,
     enabled: false,
+    /**
+     * URL pública del relay (`wss://host/relay`). Es el túnel que usan los
+     * teléfonos que están fuera de la LAN. Con `relaySecret` configurado, la
+     * PC abre la conexión saliente sola.
+     */
+    relayUrl: embedded.relayUrl || '',
+    /** Secreto de host del relay. Viaja solo en la cabecera de la PC. */
+    hostSecret: embedded.relaySecret || '',
+    /** Sala fija del relay: el teléfono no necesita conocerla. */
+    relayRoom: embedded.relayRoom || 'atelier-phone',
     /** URL pública del servicio de señalización (wss://host/signal). */
     publicSignalUrl: '',
     /** URL de la aplicación web del teléfono, para el QR y el enlace. */
-    appUrl: 'https://atelier-graphics.vercel.app/',
+    appUrl: embedded.appUrl || 'https://atelier-graphics.vercel.app/',
     /** Puerto del servidor local. null = elegir automáticamente. */
     port: null,
     /** Códigos sin usar vencen a los 5 minutos. */
@@ -769,7 +810,9 @@ export function defaultPhoneConfig(options = {}) {
     /** Segundos que un teléfono ya vinculado puede estar desconectado. */
     graceSeconds: 60,
     /** Servidores ICE repartidos al teléfono (STUN público + TURN propio). */
-    iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+    iceServers: Array.isArray(embedded.iceServers) && embedded.iceServers.length
+      ? sanitizeIceServers(embedded.iceServers, { maxServers: 8 })
+      : [{ urls: 'stun:stun.l.google.com:19302' }],
     /** Deja pasar la señalización local por el proxy si la app está en Vercel. */
     allowLocalProxy: true,
     /** Secreto que el proxy público debe presentar en ?rt= (vacío = sin relay). */
@@ -805,6 +848,18 @@ export function resolvePhoneConfig(stored) {
     allowLocalProxy: stored.allowLocalProxy !== false,
     allowInsecureLocal: stored.allowInsecureLocal !== false,
     relaySecret: typeof stored.relaySecret === 'string' ? stored.relaySecret.slice(0, 128) : '',
+    // Relay embebido. Un valor guardado solo gana si es usable: una URL vieja,
+    // inválida o vacía cae al valor del paquete (y lo mismo el secreto, que si
+    // se guardó vacío significaría "no configurado", no "sin relay").
+    relayUrl: normalizeRelayUrl(stored.relayUrl) || defaults.relayUrl,
+    hostSecret:
+      typeof stored.hostSecret === 'string' && stored.hostSecret.length >= 24
+        ? stored.hostSecret.slice(0, 256)
+        : defaults.hostSecret,
+    relayRoom:
+      typeof stored.relayRoom === 'string' && stored.relayRoom.trim()
+        ? stored.relayRoom.trim().slice(0, 64)
+        : defaults.relayRoom,
   };
 }
 
