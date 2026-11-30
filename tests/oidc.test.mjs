@@ -417,3 +417,55 @@ test('alg none no se acepta', async () => {
   assert.equal(result.ok, false);
   assert.match(result.error, /algoritmo/);
 });
+
+test('si el primer puerto está ocupado, usa el alternativo registrado', async () => {
+  // Ocupa un puerto real para simular un firewall o un proceso ajeno.
+  const blocker = http.createServer();
+  await new Promise((resolve) => blocker.listen(0, '127.0.0.1', resolve));
+  const busy = blocker.address().port;
+  // El alternativo es un puerto libre distinto.
+  const probe = http.createServer();
+  await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const free = probe.address().port;
+  await new Promise((resolve) => probe.close(resolve));
+
+  const client = createNativeOidcClient({
+    issuer: providerIssuer,
+    clientId: CLIENT_ID,
+    redirectPort: busy,
+    redirectPorts: [free],
+    nonceFactory: () => 'nonce-puerto',
+    openExternal: async () => {
+      throw new Error('no debe abrir el navegador: solo interesa el bind');
+    },
+  });
+  try {
+    const result = await client.login();
+    // Llegó hasta abrir el navegador: encontró puerto y no murió por el ocupado.
+    assert.equal(result.ok, false);
+    assert.match(result.detail || result.error, /no debe abrir|abrir/i);
+  } finally {
+    await new Promise((resolve) => blocker.close(resolve));
+  }
+});
+
+test('si no hay ningún puerto, el error dice cuáles se probaron', async () => {
+  const blocker = http.createServer();
+  await new Promise((resolve) => blocker.listen(0, '127.0.0.1', resolve));
+  const busy = blocker.address().port;
+  const client = createNativeOidcClient({
+    issuer: providerIssuer,
+    clientId: CLIENT_ID,
+    redirectPort: busy,
+    redirectPorts: [busy],
+    openExternal: async () => {},
+  });
+  try {
+    const result = await client.login();
+    assert.equal(result.ok, false);
+    assert.match(result.error, /puerto loopback/);
+    assert.match(result.error, new RegExp(String(busy)));
+  } finally {
+    await new Promise((resolve) => blocker.close(resolve));
+  }
+});

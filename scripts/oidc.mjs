@@ -175,6 +175,12 @@ export function createNativeOidcClient({
    * y una lista de 65 535 puertos registrados no es una configuración seria.
    */
   redirectPort = 45871,
+  /**
+   * Puertos alternativos, en orden. El proveedor compara `redirect_uri` exacto,
+   * así que solo vale la pena tener unos pocos registrados (no 65 535). Ninguno
+   * se usa si no está registrado: esto no inventa redirects.
+   */
+  redirectPorts = [],
   openExternal = () => {},
   fetchImpl = globalThis.fetch,
   logger = () => {},
@@ -257,19 +263,49 @@ export function createNativeOidcClient({
     const nonce = nonceFactory();
 
     const server = http.createServer();
-    const redirectUri = await new Promise((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(redirectPort, '127.0.0.1', () => {
-        const { port } = server.address();
-        if (port !== redirectPort) {
-          // Si el sistema devolvió otro puerto, el registro del proveedor ya no
-          // coincide: es mejor fallar que mandar un redirect_uri no registrado.
-          reject(new Error(`el puerto loopback ${redirectPort} está ocupado`));
-          return;
-        }
-        resolve(`http://127.0.0.1:${port}/callback`);
+    const candidates = [redirectPort, ...redirectPorts].filter((port, index, all) => port > 0 && all.indexOf(port) === index);
+
+    /** Intenta un puerto; falla con un motivo legible si no se puede. */
+    const listenOn = (port) =>
+      new Promise((resolve, reject) => {
+        const onError = (error) => {
+          server.removeListener('listening', onListening);
+          reject(error);
+        };
+        const onListening = () => {
+          server.removeListener('error', onError);
+          const actual = server.address().port;
+          if (actual !== port) {
+            // El sistema devolvió otro puerto: el registro del proveedor ya no
+            // coincide. Mejor fallar que mandar un redirect_uri no registrado.
+            server.close();
+            reject(new Error(`el puerto loopback ${port} no se pudo fijar`));
+            return;
+          }
+          resolve(`http://127.0.0.1:${actual}/callback`);
+        };
+        server.once('error', onError);
+        server.once('listening', onListening);
+        server.listen(port, '127.0.0.1');
       });
-    });
+
+    let redirectUri = '';
+    let callbackTimer = null;
+    const tried = [];
+    for (const port of candidates) {
+      try {
+        redirectUri = await listenOn(port);
+        break;
+      } catch (error) {
+        tried.push(`${port} (${error.code || error.message})`);
+      }
+    }
+    if (!redirectUri) {
+      // Sin puerto no hay login, y el mensaje tiene que decir qué se intentó:
+      // el usuario necesita saber si es un firewall, otro programa o el
+      // registro del proveedor.
+      return { ok: false, error: `no hay puerto loopback disponible; probados: ${tried.join(', ')}` };
+    }
 
     try {
       const url = new URL(doc.authorization_endpoint);
@@ -282,8 +318,15 @@ export function createNativeOidcClient({
       url.searchParams.set('code_challenge', challenge);
       url.searchParams.set('code_challenge_method', 'S256');
 
+      // El temporizador del callback se guarda para poder limpiarlo cuando el
+      // login termina por otra vía (navegador roto, puerto ocupado). Si no, es
+      // un handle vivo de cinco minutos y una fuga en cada intento fallido.
       const codePromise = new Promise((resolve) => {
-        const timer = setTimeout(() => resolve({ error: 'timeout', detail: 'no volvió el navegador' }), 5 * 60_000);
+        callbackTimer = setTimeout(
+          () => resolve({ error: 'timeout', detail: 'no volvió el navegador' }),
+          5 * 60_000,
+        );
+        callbackTimer.unref?.();
         server.on('request', (req, res) => {
           const parsed = new URL(req.url || '/', 'http://127.0.0.1');
           if (parsed.pathname !== '/callback') {
@@ -295,7 +338,7 @@ export function createNativeOidcClient({
           const returnedState = parsed.searchParams.get('state');
           res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
           res.end('<h2>Atelier</h2><p>Ya podés volver a la aplicación.</p>');
-          clearTimeout(timer);
+          clearTimeout(callbackTimer);
           if (error) return resolve({ error, detail: parsed.searchParams.get('error_description') || '' });
           if (returnedState !== state) return resolve({ error: 'state', detail: 'la respuesta no corresponde a este login' });
           if (!code) return resolve({ error: 'sin_code', detail: 'el proveedor no devolvió código' });
@@ -304,7 +347,13 @@ export function createNativeOidcClient({
       });
 
       logger('info', 'Atelier: abriendo el navegador para iniciar sesión');
-      await openExternal(url.toString());
+      try {
+        await openExternal(url.toString());
+      } catch (error) {
+        // Sin navegador no hay login, pero el servidor loopback ya está
+        // escuchando: el `finally` tiene que poder cerrarlo.
+        return { ok: false, error: 'navegador', detail: String(error?.message || error) };
+      }
       const result = await codePromise;
       if (!result.code) return { ok: false, error: result.error, detail: result.detail };
 
@@ -348,7 +397,16 @@ export function createNativeOidcClient({
       }
       return { ok: true, tokens, identity, discovery: doc };
     } finally {
-      server.close();
+      if (callbackTimer) clearTimeout(callbackTimer);
+      // Dos trampas de `close()`:
+      //  1. no llama al callback si el servidor nunca llegó a escuchar (todos
+      //     los puertos ocupados), y esperarlo colgaría;
+      //  2. espera a que se cierren las conexiones keep-alive, que siguen
+      //     abiertas aunque el navegador ya haya recibido la respuesta.
+      if (server.listening) {
+        server.closeAllConnections?.();
+        await new Promise((resolve) => server.close(resolve));
+      }
     }
   }
 

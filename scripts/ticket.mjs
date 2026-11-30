@@ -56,6 +56,8 @@ import crypto from 'node:crypto';
 
 export const TICKET_BYTES = 32;
 export const TICKET_TTL_MS = 30_000;
+/** Tope de cambios de ticket por sesión: más que eso es un bucle, no un fallo. */
+export const MAX_TICKET_MINTS_PER_SESSION = 10;
 
 /** Ticket opaco: base64url de 32 bytes (43 caracteres), sin estructura legible. */
 export function createTicketValue() {
@@ -71,6 +73,8 @@ export function createTicketValue() {
  */
 export function createTicketStore({ ttlMs = TICKET_TTL_MS, now = Date.now } = {}) {
   const tickets = new Map();
+  /** Vida de una sesión del servicio: si se cae el socket, se reconecta dentro. */
+  const SESSION_TTL_MS = 60 * 60_000;
 
   const purge = () => {
     const current = now();
@@ -84,7 +88,7 @@ export function createTicketStore({ ttlMs = TICKET_TTL_MS, now = Date.now } = {}
    * El llamador (el relay) es quien validó el access token: acá no se aceptan
    * tokens, solo datos ya verificados.
    */
-  function issue({ accountId, studioId, deviceId = '', kind = 'phone' } = {}) {
+  function issue({ accountId, studioId, deviceId = '', kind = 'phone', sessionId = '' } = {}) {
     if (!accountId || !studioId) throw new Error('ticket sin cuenta o sin Studio');
     purge();
     const value = createTicketValue();
@@ -93,6 +97,9 @@ export function createTicketStore({ ttlMs = TICKET_TTL_MS, now = Date.now } = {}
       studioId: String(studioId),
       deviceId: String(deviceId),
       kind,
+      // Sesión del servicio Atelier a la que se ata el ticket. Si viene, el
+      // ticket solo puede abrir una conexión de ESAS sesiones.
+      sessionId: String(sessionId),
       expiresAt: now() + ttlMs,
       used: false,
     });
@@ -107,6 +114,8 @@ export function createTicketStore({ ttlMs = TICKET_TTL_MS, now = Date.now } = {}
   function redeem(value) {
     if (typeof value !== 'string' || !value) return null;
     const record = tickets.get(value);
+    // Se borra incluso si venció: así una copia del ticket no gana por
+    // reintentar después (el registro ya no existe).
     if (!record) return null;
     tickets.delete(value);
     if (record.used || record.expiresAt <= now()) return null;
@@ -115,7 +124,72 @@ export function createTicketStore({ ttlMs = TICKET_TTL_MS, now = Date.now } = {}
       studioId: record.studioId,
       deviceId: record.deviceId,
       kind: record.kind,
+      sessionId: record.sessionId,
     };
+  }
+
+  /**
+   * Sesión del **servicio Atelier** (no de InfiniHon). Nace de un access token
+   * ya validado y vive en el relay; es lo que se ata a los tickets. Los
+   * mensajes del WebSocket llevan su `sessionId`, así que un ticket robado no
+   * sirve para escribir en otra sesión.
+   */
+  const sessions = new Map();
+
+  function openSession({ accountId, deviceId = '', kind = 'phone', ttlMs: sessionTtl = SESSION_TTL_MS } = {}) {
+    if (!accountId) throw new Error('sesión sin cuenta');
+    const sessionId = crypto.randomBytes(24).toString('base64url');
+    sessions.set(sessionId, {
+      accountId: String(accountId),
+      deviceId: String(deviceId),
+      kind,
+      expiresAt: now() + sessionTtl,
+      mintedTickets: 0,
+    });
+    return { sessionId, expiresIn: Math.floor(sessionTtl / 1000) };
+  }
+
+  /** Devuelve la sesión si existe y está viva; `null` si no. */
+  function getSession(sessionId) {
+    const session = sessions.get(String(sessionId || ''));
+    if (!session) return null;
+    if (session.expiresAt <= now()) {
+      sessions.delete(sessionId);
+      return null;
+    }
+    return { sessionId, accountId: session.accountId, deviceId: session.deviceId, kind: session.kind };
+  }
+
+  /**
+   * Emite un ticket ligado a una sesión existente. `null` si la sesión no
+   * existe, venció o ya gastó su cupo de cambios de ticket (un bucle de
+   * reconexión no debe convertirse en un grifo de tickets).
+   */
+  function issueForSession(sessionId, { studioId = '' } = {}) {
+    if (!studioId) throw new Error('el ticket necesita el Studio al que se conecta');
+    const session = sessions.get(String(sessionId || ''));
+    if (!session || session.expiresAt <= now()) return null;
+    if (session.mintedTickets >= MAX_TICKET_MINTS_PER_SESSION) return null;
+    session.mintedTickets += 1;
+    return issue({
+      studioId,
+      accountId: session.accountId,
+      deviceId: session.deviceId,
+      kind: session.kind,
+      sessionId,
+    });
+  }
+
+  function closeSession(sessionId) {
+    sessions.delete(String(sessionId || ''));
+  }
+
+  function sessionCount() {
+    const current = now();
+    for (const [id, session] of sessions) {
+      if (session.expiresAt <= current) sessions.delete(id);
+    }
+    return sessions.size;
   }
 
   /** Solo para pruebas y diagnóstico: cuántos tickets vivos hay. */
@@ -124,7 +198,7 @@ export function createTicketStore({ ttlMs = TICKET_TTL_MS, now = Date.now } = {}
     return tickets.size;
   }
 
-  return { issue, redeem, size };
+  return { issue, redeem, size, openSession, getSession, issueForSession, closeSession, sessionCount };
 }
 
 /**
@@ -148,13 +222,20 @@ export function ticketFromUpgrade({ url = '', headers = {} } = {}) {
 }
 
 /**
- * Oculta el ticket de una URL antes de registrarla en un log. Cualquier cosa
- * que se loguee pasa por acá; el ticket es de un solo uso, pero un log es
- * permanente y no hay razón para conservarlo.
+ * Oculta credenciales antes de registrar algo en un log.
+ *
+ * No alcanza con limpiar URLs: un cuerpo `application/x-www-form-urlencoded`
+ * (`code=…&code_verifier=…`), un `Bearer` en una cabecera y un JSON de error de
+ * un proveedor también llevan secretos. Esta función es la que se aplica a
+ * **todo** lo que se loguee, y es mejor que sobre a que falte: un log es
+ * permanente y no hay forma de pedirle un token de vuelta.
  */
-export function redactTicket(url = '') {
-  return String(url)
-    .replace(/([?&]ticket=)[^&\s]*/gi, '$1[redactado]')
-    .replace(/([?&]code=)[^&\s]*/gi, '$1[redactado]')
-    .replace(/([?&]token=)[^&\s]*/gi, '$1[redactado]');
+export function redactTicket(text = '') {
+  return String(text)
+    // Pares clave=valor típicos de query strings y formularios.
+    .replace(/(^|[?&;\s])(ticket|code|code_verifier|code_challenge|token|access_token|refresh_token|id_token|client_secret|password|state|nonce)=[^&;\s"']*/gi, '$1$2=[redactado]')
+    // Cabeceras de autorización y de ticket.
+    .replace(/(authorization:\s*)(bearer|basic)\s+[^\s,]+/gi, '$1$2 [redactado]')
+    .replace(/\b(eyJ[A-Za-z0-9_-]{8,})\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g, '[jwt-redactado]')
+    .replace(/(x-atelier-ticket:\s*)[^\s,]+/gi, '$1[redactado]');
 }

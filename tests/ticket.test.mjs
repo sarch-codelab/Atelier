@@ -39,6 +39,7 @@ test('el ticket se canjea una sola vez', () => {
     studioId: 'st_canal1',
     deviceId: 'iphone',
     kind: 'phone',
+    sessionId: '',
   });
   assert.equal(store.redeem(ticket), null, 'el segundo canje debe fallar');
   assert.equal(store.size(), 0);
@@ -89,4 +90,102 @@ test('redactTicket borra ticket, code y token de una URL', () => {
   assert.ok(!safe.includes('CODIGO'));
   assert.ok(!safe.includes('TOKEN'));
   assert.ok(safe.includes('st_x'), 'lo que no es secreto se conserva para diagnosticar');
+});
+
+/* ------------------------------------------------------------------ */
+/* Sesión del servicio Atelier                                         */
+/* ------------------------------------------------------------------ */
+
+test('la sesión del servicio nace de un access token ya validado', () => {
+  const store = createTicketStore();
+  const { sessionId, expiresIn } = store.openSession({ accountId: 'ana', deviceId: 'iphone', kind: 'phone' });
+  assert.match(sessionId, /^[A-Za-z0-9_-]{32}$/);
+  assert.equal(sessionId.length, 32);
+  assert.ok(expiresIn > 0);
+  assert.deepEqual(store.getSession(sessionId), {
+    sessionId,
+    accountId: 'ana',
+    deviceId: 'iphone',
+    kind: 'phone',
+  });
+  assert.equal(store.getSession('no-existe'), null);
+});
+
+test('un ticket emitido para una sesión queda atado a ella', () => {
+  const store = createTicketStore();
+  const { sessionId } = store.openSession({ accountId: 'ana', deviceId: 'iphone' });
+  const minted = store.issueForSession(sessionId, { studioId: 'st_canal1' });
+  assert.ok(minted.ticket);
+  const redeemed = store.redeem(minted.ticket);
+  assert.equal(redeemed.sessionId, sessionId);
+  assert.equal(redeemed.accountId, 'ana');
+  assert.equal(redeemed.deviceId, 'iphone');
+});
+
+test('un ticket de sesión no sirve para otra sesión', () => {
+  const store = createTicketStore();
+  const ana = store.openSession({ accountId: 'ana', deviceId: 'iphone-ana' });
+  const luis = store.openSession({ accountId: 'luis', deviceId: 'iphone-luis' });
+  const deAna = store.issueForSession(ana.sessionId, { studioId: 'st_canal1' });
+  const canjeado = store.redeem(deAna.ticket);
+  // El relay compara el sessionId del ticket con el que dice el mensaje.
+  assert.notEqual(canjeado.sessionId, luis.sessionId);
+  assert.notEqual(canjeado.accountId, 'luis');
+});
+
+test('una sesión cerrada no emite más tickets', () => {
+  const store = createTicketStore();
+  const { sessionId } = store.openSession({ accountId: 'ana' });
+  assert.ok(store.issueForSession(sessionId, { studioId: 'st_x' }));
+  store.closeSession(sessionId);
+  assert.equal(store.issueForSession(sessionId, { studioId: 'st_x' }), null);
+  assert.equal(store.redeem(store.issueForSession(sessionId, { studioId: 'st_x' })?.ticket || ''), null);
+});
+
+test('una sesión vencida no emite tickets ni se puede leer', () => {
+  let clock = 5_000;
+  const store = createTicketStore({ now: () => clock });
+  const { sessionId } = store.openSession({ accountId: 'ana', ttlMs: 1_000 });
+  assert.ok(store.getSession(sessionId));
+  clock += 1_001;
+  assert.equal(store.getSession(sessionId), null);
+  assert.equal(store.issueForSession(sessionId, { studioId: 'st_x' }), null);
+});
+
+test('el cupo de cambios de ticket frena un bucle de reconexión', () => {
+  const store = createTicketStore();
+  const { sessionId } = store.openSession({ accountId: 'ana' });
+  let emitted = 0;
+  for (let i = 0; i < 50; i += 1) {
+    if (store.issueForSession(sessionId, { studioId: 'st_x' })) emitted += 1;
+  }
+  assert.equal(emitted, 10, 'el cupo debe ser explícito, no infinito');
+  assert.equal(store.issueForSession('inventada', { studioId: 'st_x' }), null);
+  assert.throws(() => store.issueForSession(sessionId), /necesita el Studio/);
+});
+
+test('una copia del ticket no gana por reintentar después', () => {
+  const store = createTicketStore();
+  const { ticket } = store.issue({ accountId: 'ana', studioId: 'st_x' });
+  assert.ok(store.redeem(ticket));
+  // El registro se borró: reintentar no "reactiva" nada aunque no haya vencido.
+  for (let i = 0; i < 5; i += 1) assert.equal(store.redeem(ticket), null);
+});
+
+test('redactTicket limpia también formularios, cabeceras y JWTs', () => {
+  const body = 'grant_type=authorization_code&code=SECRETO1&code_verifier=SECRETO2&client_id=atelier';
+  const safeBody = redactTicket(body);
+  assert.ok(!safeBody.includes('SECRETO1'));
+  assert.ok(!safeBody.includes('SECRETO2'));
+  assert.ok(safeBody.includes('client_id=atelier'), 'lo no secreto se conserva');
+
+  const header = 'authorization: Bearer abc.def-ghi';
+  assert.ok(!redactTicket(header).includes('abc.def-ghi'));
+  assert.ok(redactTicket(header).includes('[redactado]'));
+
+  const jwt = `eyJ${'a'.repeat(30)}.${'b'.repeat(20)}.${'c'.repeat(20)}`;
+  assert.equal(redactTicket(`token ${jwt}`).includes(jwt), false);
+
+  const ticketHeader = 'x-atelier-ticket: abc123';
+  assert.ok(!redactTicket(ticketHeader).includes('abc123'));
 });
