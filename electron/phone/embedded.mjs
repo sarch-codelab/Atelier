@@ -50,14 +50,19 @@ const FACTORY = Object.freeze({
  * esté (desarrollo, pruebas): en ese caso quedan los valores de fábrica.
  */
 function readEmbeddedFile() {
-  // `import.meta.url` funciona igual dentro del asar de Electron.
-  const file = new URL('./embedded.config.json', import.meta.url);
-  try {
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
+  // `import.meta.url` funciona dentro del asar de Electron (Electron parchea
+  // `fs` para leer el archivo empaquetado). El respaldo por ruta relativa cubre
+  // el caso de correr desde `dist/` sin empaquetar.
+  const candidates = [new URL('./embedded.config.json', import.meta.url), 'electron/phone/embedded.config.json'];
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8'));
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      /* se prueba el siguiente */
+    }
   }
+  return {};
 }
 
 const clean = (value, max = 300) =>

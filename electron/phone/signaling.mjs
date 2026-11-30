@@ -813,6 +813,14 @@ export function defaultPhoneConfig(options = {}) {
     iceServers: Array.isArray(embedded.iceServers) && embedded.iceServers.length
       ? sanitizeIceServers(embedded.iceServers, { maxServers: 8 })
       : [{ urls: 'stun:stun.l.google.com:19302' }],
+    /**
+     * TURN embebido: URL(s) y secreto compartido. Sin el secreto no hay
+     * credenciales temporales y coturn rechazaría cada teléfono fuera de la LAN.
+     */
+    turnUrls: Array.isArray(embedded.turnUrls) ? embedded.turnUrls : [],
+    turnSecret: embedded.turnSecret || '',
+    turnUsername: embedded.turnUsername || 'atelier',
+    turnTtlSeconds: Number(embedded.turnTtlSeconds) || 3600,
     /** Deja pasar la señalización local por el proxy si la app está en Vercel. */
     allowLocalProxy: true,
     /** Secreto que el proxy público debe presentar en ?rt= (vacío = sin relay). */
@@ -839,10 +847,25 @@ export function resolvePhoneConfig(stored) {
       ? sanitizeIceServers(stored.iceServers, { maxServers: 8 })
       : defaults.iceServers,
     // Campos propios del TURN que no viajan al teléfono (solo al servidor).
-    turnUrls: Array.isArray(stored.turnUrls) ? stored.turnUrls.filter((url) => typeof url === 'string') : [],
-    turnSecret: typeof stored.turnSecret === 'string' ? stored.turnSecret : '',
-    turnTtlSeconds: Math.min(86_400, Math.max(60, Math.round(Number(stored.turnTtlSeconds) || 3600))),
-    turnUsername: typeof stored.turnUsername === 'string' && stored.turnUsername ? stored.turnUsername.slice(0, 64) : 'atelier',
+    // Los del paquete ocupan su lugar cuando no hay valores guardados usables.
+    turnUrls:
+      Array.isArray(stored.turnUrls) && stored.turnUrls.filter((url) => typeof url === 'string').length
+        ? stored.turnUrls.filter((url) => typeof url === 'string')
+        : defaults.turnUrls,
+    // Cualquier secreto no vacío cuenta: el largo lo exige el generador del
+    // paquete, no el servidor (coturn acepta secretos cortos en pruebas).
+    turnSecret:
+      typeof stored.turnSecret === 'string' && stored.turnSecret
+        ? stored.turnSecret
+        : defaults.turnSecret,
+    turnTtlSeconds: Math.min(
+      86_400,
+      Math.max(60, Math.round(Number(stored.turnTtlSeconds) || defaults.turnTtlSeconds || 3600)),
+    ),
+    turnUsername:
+      typeof stored.turnUsername === 'string' && stored.turnUsername
+        ? stored.turnUsername.slice(0, 64)
+        : defaults.turnUsername,
     tlsCert: typeof stored.tlsCert === 'string' ? stored.tlsCert : '',
     tlsKey: typeof stored.tlsKey === 'string' ? stored.tlsKey : '',
     allowLocalProxy: stored.allowLocalProxy !== false,

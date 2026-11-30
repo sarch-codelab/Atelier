@@ -130,9 +130,15 @@ export class PhoneService {
       username: config.turnUsername,
     });
     const dynamic = provider ? sanitizeIceServers(provider()) : [];
-    const merged = [...config.iceServers];
-    for (const server of dynamic) merged.push(server);
-    return merged;
+    // Un TURN sin credencial temporal no sirve: coturn lo rechaza. Se descarta
+    // la entrada base para no dejarle al navegador una variante que falla.
+    const base = config.iceServers.filter((server) => {
+      const urls = String(server.urls);
+      if (!/^turns?:/i.test(urls)) return true;
+      if (!dynamic.length) return true;
+      return !dynamic.some((entry) => String(entry.urls) === urls);
+    });
+    return [...base, ...dynamic];
   }
 
   /** Base para el servidor: usa ICE efectivo y permite TURN temporal. */
