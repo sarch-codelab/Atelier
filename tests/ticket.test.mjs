@@ -15,11 +15,12 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import {
+  createConnectionNonce,
   createTicketStore,
   redactTicket,
   ticketFromUpgrade,
   TICKET_TTL_MS,
-} from '../electron/account/ticket.mjs';
+} from '../relay/account/ticket.mjs';
 
 test('el ticket es opaco: 43 caracteres, sin datos legibles', () => {
   const store = createTicketStore();
@@ -40,6 +41,7 @@ test('el ticket se canjea una sola vez', () => {
     deviceId: 'iphone',
     kind: 'phone',
     sessionId: '',
+    connectionNonce: '',
   });
   assert.equal(store.redeem(ticket), null, 'el segundo canje debe fallar');
   assert.equal(store.size(), 0);
@@ -224,4 +226,20 @@ test('redactTicket limpia la URL completa y deja lo útil para diagnosticar', ()
   assert.equal(safe.includes('abcdefghijklmnopqrstuvwxyz'), false, 'el ticket no debe quedar en el log');
   assert.ok(safe.includes('st_canal1'), 'el Studio sí sirve para diagnosticar');
   assert.ok(safe.includes('relay.example'), 'el host sí sirve para diagnosticar');
+});
+
+test('el nonce de conexión viaja en el ticket y se devuelve al canjear', () => {
+  const store = createTicketStore();
+  const nonce = createConnectionNonce();
+  assert.equal(nonce.length, 32, '24 bytes en base64url');
+  const { ticket } = store.issue({ accountId: 'ana', studioId: 'st_x', connectionNonce: nonce });
+  assert.equal(store.redeem(ticket).connectionNonce, nonce);
+});
+
+test('un ticket sin nonce de conexión sigue siendo válido', () => {
+  // La vía URL no necesita nonce: el relay ya asignó el socket. Solo se exige
+  // cuando el ticket lo trae.
+  const store = createTicketStore();
+  const { ticket } = store.issue({ accountId: 'ana', studioId: 'st_x' });
+  assert.equal(store.redeem(ticket).connectionNonce, '');
 });

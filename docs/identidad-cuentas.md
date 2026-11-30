@@ -287,23 +287,39 @@ Alternativas descartadas:
 
 **Diseño: ticket de 30 segundos, un solo uso, atado a la sesión.**
 
-1. El cliente tiene `sessionId` de §7.2.
-2. `POST /atelier/ticket` con **el `sessionId` y el `access token` otra vez**.
-   El relay revalida el access token (no confía en el `sessionId` solo, por si
-   fue robado) **y** comprueba que la cuenta del token sea la dueña de la
-   sesión y del Studio pedido.
-3. Ticket opaco (32 bytes), 30 segundos, un uso, atado a
-   `cuenta + studio + dispositivo + sessionId`.
-4. `new WebSocket(`${relay}/ws?ticket=${ticket}`)`.
-5. El relay borra el ticket antes de mirarlo → 401 si no existe, venció o ya se
-   usó. Con el ticket canjeado obtiene la sesión y completa el handshake.
+Hay dos vías para llevarlo, y el relay acepta **las dos con la misma
+compuerta**:
 
-Por qué el ticket sí puede ir en la URL: deja de ser un secreto reutilizable, y
-además **está atado a una sesión**: aunque alguien lo capture y lo use primero,
-solo puede abrir un socket de *esa* sesión, y **cualquier escritura requiere
-además el `sessionId`** (§8.1), que viaja en el cuerpo del mensaje, no en la
-URL. El relay redacta el ticket antes de cualquier log (`redactTicket`) y no lo
-guarda en `--state-file`.
+| | **URL** (`?ticket=…`) | **Primera trama** |
+| --- | --- | --- |
+| Cómo viaja | Query del handshake | `{type:'auth', ticket, connectionNonce}` tras abrir |
+| Ventaja | Simple; el relay sabe con quién habla antes de aceptar | No toca la URL ni los logs |
+| Problema | La URL queda en logs, `Referer` e historial | El socket está abierto antes de validar: consumo sin credencial |
+| Mitigación | `redactTicket` + ticket de 30 s + atado a sesión | Compuerta: sin mensaje en 5 s → cierre 4408; 3 mensajes máx → 4409; tope global de sockets pendientes |
+| Nonce | No hace falta (el socket es el que pidió el ticket) | **Sí**: el relay genera el nonce, viaja en el ticket y el cliente lo demuestra en la primera trama |
+
+Por qué el nonce importa en la vía «primera trama»: el ticket igual viaja en la
+URL **del handshake**, así que un atacante que pueda leerla (sniffer TLS local,
+proxy con logs) podría conectarse primero. Con nonce, ve la URL pero **no** la
+primera trama, que va cifrada hacia el servidor. Acota el ataque; no lo elimina.
+
+El relay nace **cerrado**: no hay sesión, ni sala, ni cuenta hasta que el
+ticket se canjea. Y los mensajes pre-auth **no se guardan para después**: se
+descartan y se cuentan (`relay/account/gate.mjs`, 12 pruebas).
+
+Pasos, iguales en las dos vías:
+
+1. El cliente tiene `sessionId` de §7.2.
+2. `POST /atelier/ticket` con el `sessionId` **y el access token otra vez**. El
+   relay revalida el token (no confía en el `sessionId` solo, por si fue
+   robado) y comprueba que la cuenta sea la dueña de la sesión y del Studio.
+3. Ticket opaco (32 bytes), 30 segundos, un uso, atado a
+   `cuenta + studio + dispositivo + sessionId` (+ `connectionNonce` en la vía
+   mensaje).
+4. El cliente conecta por la vía elegida.
+5. El relay borra el ticket antes de mirarlo → 401 si no existe, venció o ya se
+   usó. Con el ticket canjeado obtiene la sesión y recién ahí el handshake
+   queda completo.
 
 **Lo que el ticket no resuelve**: la carrera. Si el atacante lo usa antes que el
 cliente legítimo, gana el socket. La ventana es de 30 segundos y el canal es
@@ -541,7 +557,7 @@ Por eso:
 | Fase | Qué | Depende de |
 | --- | --- | --- |
 | **0** | Este documento y la comparación de redirects; contrato acordado con Field | Nada (esto) |
-| **0.5** | **Staging del proveedor** + elegir el redirect del escritorio con una prueba real | #1, #2, #3, #8 de §5 y [`redirect-escritorio.md`](redirect-escritorio.md) |
+| **0.5** | **Staging del proveedor** + elegir el redirect del escritorio con una prueba real. El guion está en [`pruebas-staging.md`](pruebas-staging.md) | #1, #2, #3, #8 de §5 y [`redirect-escritorio.md`](redirect-escritorio.md) |
 | **1** | Cliente OIDC nativo en Studio (hecho, contra proveedor de referencia) + almacenamiento seguro de tokens | Fase 0.5 |
 | **2** | Relay: `POST /atelier/session`, validación de access token, tabla de cuentas y Studios | Fase 1 |
 | **3** | Ticket atado a sesión, handshake por ticket, `GET /studios`, contrato v2 | Fase 2 |
@@ -561,31 +577,55 @@ Todo probado **contra un proveedor de referencia local**, no contra InfiniHon.
 
 | Módulo | Qué hace | Pruebas |
 | --- | --- | --- |
-| `electron/account/oidc.mjs` | discovery, login PKCE con redirect fijo, `state`, `nonce`, canje, verificación del ID token contra el JWKS, refresh, `verifyJwt` con distinción ID/access, puertos alternativos | 18 |
-| `electron/account/ticket.mjs` | emisión, canje de un solo uso, extracción en el upgrade (solo la query), redacción de logs, sesión de Atelier con `sessionId` rotado, cupo de tickets, atadura ticket↔sesión | 18 |
-| `electron/account/policy.mjs` | correo verificado consultado del lado del relay, **falla cerrado** en ocho situaciones | 9 |
-| `tests/package.test.mjs` | lo que viaja en el `.exe`: lee `build.files` real y comprueba los imports | 4 |
+| `electron/account/oidc.mjs` | discovery, login PKCE con redirect fijo, `state`, `nonce`, canje, verificación del ID token contra el JWKS, refresh, puertos alternativos | 12 |
+| `relay/account/verify.mjs` | validación de tokens: firma, `iss`, `aud`, `exp`, `typ`; distinción ID/access | 9 |
+| `relay/account/ticket.mjs` | sesión de Atelier con `sessionId` rotado, tickets de un uso atados a sesión, `connectionNonce`, redacción de logs | 20 |
+| `relay/account/policy.mjs` | correo verificado consultado del lado del relay, **falla cerrado** en ocho situaciones | 9 |
+| `relay/account/gate.mjs` | compuerta del WebSocket: nada antes del ticket, cierre por tiempo, flood y capacidad | 12 |
+| `tests/package.test.mjs` | qué viaja en el `.exe`, que el relay no viaje, y que el staging se ejecute | 7 |
 
-### 15.1 Los módulos viven en `electron/`, no en `scripts/`
+Total: **69 pruebas** en los módulos de cuentas y empaquetado.
 
-`electron-builder` empaqueta solo lo que dice `build.files`: `dist/**`,
-`electron/**`, `package.json` y dos `node_modules`. **`scripts/` no se
-empaqueta.** Cuando moví el cliente OIDC a `scripts/` para "sacarlo del `.exe`",
-lo saqué de verdad: nadie lo importaba todavía, así que las pruebas seguían
-verdes y la app instalada habría fallado con `ERR_MODULE_NOT_FOUND` al primer
-login.
+### 15.1 Qué corre dónde (y por qué importa)
 
-La regla correcta, ahora explícita en un test:
+La regla: **si el cliente pudiera saltarse la comprobación editando el código de
+su máquina, la comprobación está en el lugar equivocado.**
 
-- lo que **corre en la PC** (login, sesión, tokens) va en `electron/` y **sí**
-  se empaqueta;
-- lo que **corre en el relay** (validar tokens, emitir tickets) no va acá;
-- un módulo que se comparte entre los dos se escribe sin dependencias de
-  `node_modules` y se duplica con una prueba que los compara, o se publica como
-  paquete. Hoy no hay ninguno compartido: el relay todavía no existe.
+| Módulo | Dónde corre | En el `.exe` | Qué decide |
+| --- | --- | --- | --- |
+| `electron/account/oidc.mjs` | PC del usuario | **sí** | cómo hablar con el proveedor: PKCE, redirect, validar el ID token |
+| `relay/account/verify.mjs` | VPS | no | si el token es válido y de qué tipo |
+| `relay/account/policy.mjs` | VPS | no | si la cuenta tiene el correo verificado |
+| `relay/account/ticket.mjs` | VPS | no | qué sesión existe y qué ticket se emite |
+| `relay/account/gate.mjs` | VPS | no | si un WebSocket puede hablar |
 
-`tests/package.test.mjs` lo verifica contra la configuración real, y comprobé
-que **falla** si se pone un módulo en `scripts/` (si no falla, no protege nada).
+Los tres últimos **no pueden viajar en el `.exe`**: llevan la política y las
+decisiones. El cliente solo lleva lo que necesita para autenticarse, y lo que
+trae del servidor es un `sessionId` y un ticket, no un permiso.
+
+`tests/package.test.mjs` lo comprueba contra `build.files`: falla si `relay/`
+aparece en el paquete, y falla si `oidc.mjs` deja de estar.
+
+### 15.1.1 El paquete: lo que se probó de verdad
+
+Antes solo se comprobaba la configuración. Ahora hay dos pruebas más:
+
+1. **Staging ejecutable**: se copian a un directorio aislado exactamente los
+   archivos que `build.files` incluye, y se **ejecuta el login desde ahí**. Es
+   lo que rompe en la app instalada: rutas relativas y dependencias que no
+   viajaron. Hay una prueba que corre `oidc.mjs` desde ese directorio.
+2. **`.asar` real, a mano**: se generó un `app.asar` con el staging, se extrajo
+   y se ejecutó **un login completo desde el contenido extraído**: proveedor de
+   referencia local, redirect en `127.0.0.1:45871`, PKCE, validación del ID
+   token con `nonce`, `verifyJwt` del access token. Resultado: `ok`, proceso
+   con salida 0. `relay/` **no** estaba dentro del `.asar`.
+
+**Lo que sigue sin probarse:** el `.exe` portable real. En este entorno no hay
+binario de Electron (la descarga falla: el sandbox no alcanza GitHub releases) ni
+`wine`, así que `electron-builder --dir` no puede terminar. **El empaquetado no
+está comprobado** hasta que alguien corra `npm run pack` en Windows y abra el
+`.exe` resultante. El `.asar` demuestra el contenido y la resolución de rutas,
+no el instalador.
 
 ### 15.2 El ticket en la URL: qué queda expuesto
 
@@ -623,17 +663,22 @@ Verificado sobre el valor real, no sobre el código:
 Lo que **no** está probado: que el proveedor acepte ese redirect, y el puerto
 fijo no es la decisión final ([`redirect-escritorio.md`](redirect-escritorio.md)).
 
-### 15.4 El correo verificado
+### 15.4 El correo verificado: se aplica en el servidor, no en el `.exe`
 
-`electron/account/policy.mjs` implementa la decisión que pidió Field: **si el
-relay no puede comprobar el correo, no hay sesión**. Ocho situaciones se
-rechazan con código estable (`sin_politica`, `sin_respuesta`,
-`correo_sin_verificar`); una sola pasa: fecha válida, en el pasado, con holgura
-de cinco minutos para deriva de reloj.
+`relay/account/policy.mjs` corre en el **relay**. Es deliberado: si la
+comprobación viviera en el `.exe`, cualquiera podría editarlo y saltarla; el
+cliente solo recibiría el `sessionId` **después** de que el servidor dijo que
+sí.
 
-Esto es la parte de Atelier. **No reemplaza la prueba de §5.1**: sigue
-pendiente que InfiniHon demuestre que una cuenta sin verificar no puede llegar
-a `email_verified_at`, y que ese campo no se puede escribir desde el cliente.
+Ocho situaciones se rechazan con código estable (`sin_politica`,
+`sin_respuesta`, `correo_sin_verificar`); una sola pasa: fecha válida, en el
+pasado, con holgura de cinco minutos por deriva de reloj. Sin verificador
+configurado **no hay sesión** — «no pude comprobar» nunca se convierte en «sí».
+
+Esto es la parte de Atelier. **No reemplaza la prueba de §5.1 ni las E1–E5 del
+guion**: sigue pendiente que InfiniHon demuestre que una cuenta sin verificar no
+puede llegar a `email_verified_at`, y que ese campo no se escribe desde el
+cliente.
 
 ### 15.5 Lo que NO está implementado
 

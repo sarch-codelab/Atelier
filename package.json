@@ -19,7 +19,7 @@
     "start": "vite build && electron .",
     "typecheck": "tsc --noEmit",
     "pack": "vite build && electron-builder --win portable",
-    "test": "node --test tests/signaling.test.mjs tests/phone-server.test.mjs tests/relay.test.mjs tests/relay-bridge.test.mjs tests/embedded.test.mjs tests/relay-e2e.test.mjs tests/relay-auth.test.mjs tests/lan-fallback.test.mjs tests/oidc.test.mjs tests/ticket.test.mjs tests/email-policy.test.mjs && tsx --test tests/retry.test.ts tests/receiver.test.ts tests/phone-service.test.ts",
+    "test": "node --test tests/signaling.test.mjs tests/phone-server.test.mjs tests/relay.test.mjs tests/relay-bridge.test.mjs tests/embedded.test.mjs tests/relay-e2e.test.mjs tests/relay-auth.test.mjs tests/lan-fallback.test.mjs tests/oidc.test.mjs tests/ticket.test.mjs tests/email-policy.test.mjs tests/relay-token.test.mjs tests/gate.test.mjs tests/package.test.mjs && tsx --test tests/retry.test.ts tests/receiver.test.ts tests/phone-service.test.ts",
     "test:unit": "node --test tests/signaling.test.mjs && tsx --test tests/retry.test.ts tests/receiver.test.ts",
     "test:server": "node --test tests/signaling.test.mjs tests/phone-server.test.mjs tests/relay.test.mjs tests/relay-bridge.test.mjs tests/embedded.test.mjs tests/relay-e2e.test.mjs tests/relay-auth.test.mjs tests/lan-fallback.test.mjs",
     "test:e2e": "node scripts/e2e/rtc-real.mjs",

@@ -23,9 +23,8 @@ import {
   createCodeChallenge,
   createCodeVerifier,
   createNativeOidcClient,
-  decodeJwtPayload,
-  verifyJwt,
 } from '../electron/account/oidc.mjs';
+import { decodeJwtPayload } from '../relay/account/verify.mjs';
 
 const ISSUER = 'https://id.infinihon.test';
 const CLIENT_ID = 'atelier-studio-native';
@@ -331,98 +330,6 @@ test('un ID token con otro nonce no abre sesión', async () => {
   assert.equal(result.ok, false);
   assert.equal(result.error, 'id_token');
   assert.match(result.detail, /nonce/);
-});
-
-test('un ID token no sirve para el relay: otra audiencia y otro tipo', async () => {
-  const keyFor = () => publicKey;
-  const exp = Math.floor(Date.now() / 1000) + 600;
-
-  // El ID token que Field/Studio reciben del proveedor: aud = client_id.
-  const idToken = signJwt({ iss: ISSUER, aud: CLIENT_ID, sub: 'user-ana', exp });
-  // El relay exige aud = 'authenticated' (el rol de Postgres) y tipo access.
-  const asRelay = await verifyJwt({ token: idToken, keyFor, issuer: ISSUER, audience: 'authenticated' });
-  assert.equal(asRelay.ok, false);
-  assert.equal(asRelay.error, 'audiencia');
-
-  // Aunque alguien le pusiera la audiencia "correcta", sigue siendo un ID token
-  // por `typ`: se rechaza igual, sin depender de quién armó el JWT.
-  const idTyped = signJwt({ iss: ISSUER, aud: 'authenticated', sub: 'user-ana', exp, typ: 'JWT' });
-  const byKind = await verifyJwt({
-    token: idTyped,
-    keyFor,
-    issuer: ISSUER,
-    audience: 'authenticated',
-    kind: 'access',
-  });
-  assert.equal(byKind.ok, false);
-  assert.match(byKind.error, /tipo/);
-
-  // Y el access token sí pasa, pero solo como access token.
-  const accessToken = signJwt(
-    { iss: ISSUER, aud: 'authenticated', sub: 'user-ana', exp, client_id: CLIENT_ID },
-    { typ: 'at+jwt' },
-  );
-  const ok = await verifyJwt({
-    token: accessToken,
-    keyFor,
-    issuer: ISSUER,
-    audience: 'authenticated',
-    kind: 'access',
-  });
-  assert.equal(ok.ok, true);
-  const asId = await verifyJwt({ token: accessToken, keyFor, issuer: ISSUER, audience: CLIENT_ID, kind: 'id' });
-  assert.equal(asId.ok, false, 'un access token no debe valer como ID token');
-});
-
-test('un token sin vencimiento se rechaza', async () => {
-  const token = signJwt({ iss: ISSUER, aud: 'authenticated', sub: 'user-ana' });
-  const result = await verifyJwt({ token, keyFor: () => publicKey, issuer: ISSUER, audience: 'authenticated' });
-  assert.equal(result.ok, false);
-  assert.equal(result.error, 'sin vencimiento');
-});
-
-test('un JWT con firma inválida se rechaza', async () => {
-  const token = signJwt({ iss: ISSUER, aud: CLIENT_ID, sub: 'x', exp: Math.floor(Date.now() / 1000) + 600 });
-  const [h, p, s] = token.split('.');
-  const tampered = `${h}.${base64url({ iss: ISSUER, aud: CLIENT_ID, sub: 'otro', exp: Math.floor(Date.now() / 1000) + 600 })}.${s}`;
-  const result = await verifyJwt({
-    token: tampered,
-    keyFor: () => publicKey,
-    issuer: ISSUER,
-    audience: CLIENT_ID,
-  });
-  assert.equal(result.ok, false);
-  assert.equal(result.error, 'firma');
-});
-
-test('emisor ajeno y token vencido se rechazan aunque la firma sea buena', async () => {
-  const keyFor = () => publicKey;
-  const ajeno = signJwt({ iss: 'https://otro.example', aud: CLIENT_ID, sub: 'x', exp: Math.floor(Date.now() / 1000) + 600 });
-  const r1 = await verifyJwt({ token: ajeno, keyFor, issuer: ISSUER, audience: CLIENT_ID });
-  assert.equal(r1.error, 'emisor');
-
-  const vencido = signJwt({ iss: ISSUER, aud: CLIENT_ID, sub: 'x', exp: Math.floor(Date.now() / 1000) - 10 });
-  const r2 = await verifyJwt({ token: vencido, keyFor, issuer: ISSUER, audience: CLIENT_ID });
-  assert.equal(r2.error, 'vencido');
-
-  const otraAudiencia = signJwt({ iss: ISSUER, aud: 'otra-app', sub: 'x', exp: Math.floor(Date.now() / 1000) + 600 });
-  const r3 = await verifyJwt({ token: otraAudiencia, keyFor, issuer: ISSUER, audience: CLIENT_ID });
-  assert.equal(r3.error, 'audiencia');
-});
-
-test('un token válido pasa todas las comprobaciones', async () => {
-  const token = signJwt({ iss: ISSUER, aud: [CLIENT_ID], sub: 'user-ana', exp: Math.floor(Date.now() / 1000) + 600 });
-  const result = await verifyJwt({ token, keyFor: () => publicKey, issuer: ISSUER, audience: CLIENT_ID });
-  assert.equal(result.ok, true, result.error);
-  assert.equal(result.payload.sub, 'user-ana');
-});
-
-test('alg none no se acepta', async () => {
-  const header = base64url({ alg: 'none', typ: 'JWT' });
-  const body = base64url({ iss: ISSUER, aud: CLIENT_ID, sub: 'x', exp: Math.floor(Date.now() / 1000) + 600 });
-  const result = await verifyJwt({ token: `${header}.${body}.`, keyFor: () => publicKey, issuer: ISSUER, audience: CLIENT_ID });
-  assert.equal(result.ok, false);
-  assert.match(result.error, /algoritmo/);
 });
 
 test('si el primer puerto está ocupado, usa el alternativo registrado', async () => {

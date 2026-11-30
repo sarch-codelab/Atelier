@@ -64,6 +64,11 @@ export function createTicketValue() {
   return crypto.randomBytes(TICKET_BYTES).toString('base64url');
 }
 
+/** Nonce de conexión: lo genera el relay y vuelve en la primera trama. */
+export function createConnectionNonce() {
+  return crypto.randomBytes(24).toString('base64url');
+}
+
 /**
  * Almacén de tickets de un solo uso.
  *
@@ -88,7 +93,7 @@ export function createTicketStore({ ttlMs = TICKET_TTL_MS, now = Date.now } = {}
    * El llamador (el relay) es quien validó el access token: acá no se aceptan
    * tokens, solo datos ya verificados.
    */
-  function issue({ accountId, studioId, deviceId = '', kind = 'phone', sessionId = '' } = {}) {
+  function issue({ accountId, studioId, deviceId = '', kind = 'phone', sessionId = '', connectionNonce = '' } = {}) {
     if (!accountId || !studioId) throw new Error('ticket sin cuenta o sin Studio');
     purge();
     const value = createTicketValue();
@@ -100,6 +105,11 @@ export function createTicketStore({ ttlMs = TICKET_TTL_MS, now = Date.now } = {}
       // Sesión del servicio Atelier a la que se ata el ticket. Si viene, el
       // ticket solo puede abrir una conexión de ESAS sesiones.
       sessionId: String(sessionId),
+      // Nonce que viajará en la **primera trama** del WebSocket. Sin él, quien
+      // pueda leer la URL (un sniffer TLS local) podría abrir el socket antes
+      // que el cliente legítimo. Con él, ese atacante ve la URL pero no la
+      // primera trama, que va cifrada hacia el servidor.
+      connectionNonce: String(connectionNonce),
       expiresAt: now() + ttlMs,
       used: false,
     });
@@ -125,6 +135,7 @@ export function createTicketStore({ ttlMs = TICKET_TTL_MS, now = Date.now } = {}
       deviceId: record.deviceId,
       kind: record.kind,
       sessionId: record.sessionId,
+      connectionNonce: record.connectionNonce,
     };
   }
 
@@ -165,7 +176,7 @@ export function createTicketStore({ ttlMs = TICKET_TTL_MS, now = Date.now } = {}
    * existe, venció o ya gastó su cupo de cambios de ticket (un bucle de
    * reconexión no debe convertirse en un grifo de tickets).
    */
-  function issueForSession(sessionId, { studioId = '' } = {}) {
+  function issueForSession(sessionId, { studioId = '', connectionNonce = '' } = {}) {
     if (!studioId) throw new Error('el ticket necesita el Studio al que se conecta');
     const session = sessions.get(String(sessionId || ''));
     if (!session || session.expiresAt <= now()) return null;
@@ -177,6 +188,7 @@ export function createTicketStore({ ttlMs = TICKET_TTL_MS, now = Date.now } = {}
       deviceId: session.deviceId,
       kind: session.kind,
       sessionId,
+      connectionNonce,
     });
   }
 

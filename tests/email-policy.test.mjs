@@ -13,7 +13,7 @@ import {
   checkEmailVerified,
   EMAIL_REJECTIONS,
   emailPolicyResponse,
-} from '../electron/account/policy.mjs';
+} from '../relay/account/policy.mjs';
 
 const NOW = Date.parse('2026-11-30T12:00:00.000Z');
 const now = () => NOW;
