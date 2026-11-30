@@ -243,3 +243,60 @@ test('un ticket sin nonce de conexión sigue siendo válido', () => {
   const { ticket } = store.issue({ accountId: 'ana', studioId: 'st_x' });
   assert.equal(store.redeem(ticket).connectionNonce, '');
 });
+
+/* ------------------------------------------------------------------ */
+/* peek / redeemIfMatch: mirar sin gastar                              */
+/* ------------------------------------------------------------------ */
+
+test('peek no consume el ticket', () => {
+  const store = createTicketStore();
+  const { ticket } = store.issue({ accountId: 'ana', studioId: 'st_x' });
+  assert.equal(store.peek(ticket).accountId, 'ana');
+  assert.equal(store.peek(ticket).accountId, 'ana');
+  assert.equal(store.size(), 1, 'mirar no gasta');
+});
+
+test('peek ve el vencido como nulo', () => {
+  let clock = 1_000_000;
+  const store = createTicketStore({ now: () => clock });
+  const { ticket } = store.issue({ accountId: 'ana', studioId: 'st_x' });
+  clock += 30_001;
+  assert.equal(store.peek(ticket), null);
+});
+
+test('peek con nonce distinto devuelve nulo y no gasta', () => {
+  const store = createTicketStore();
+  const nonce = createConnectionNonce();
+  const { ticket } = store.issue({ accountId: 'ana', studioId: 'st_x', connectionNonce: nonce });
+  assert.equal(store.peek(ticket, { connectionNonce: 'otro' }), null);
+  assert.equal(store.size(), 1);
+  assert.equal(store.peek(ticket, { connectionNonce: nonce }).accountId, 'ana');
+});
+
+test('redeemIfMatch gasta solo cuando el nonce coincide', () => {
+  const store = createTicketStore();
+  const nonce = createConnectionNonce();
+  const { ticket } = store.issue({ accountId: 'ana', studioId: 'st_x', connectionNonce: nonce });
+
+  assert.equal(store.redeemIfMatch(ticket, { connectionNonce: 'mal' }), null);
+  assert.equal(store.size(), 1, 'el nonce malo no gasta el ticket');
+
+  const record = store.redeemIfMatch(ticket, { connectionNonce: nonce });
+  assert.equal(record.accountId, 'ana');
+  assert.equal(store.size(), 0);
+  assert.equal(store.redeemIfMatch(ticket, { connectionNonce: nonce }), null, 'un solo uso');
+});
+
+test('redeemIfMatch sin condición de nonce se comporta como redeem', () => {
+  const store = createTicketStore();
+  const { ticket } = store.issue({ accountId: 'ana', studioId: 'st_x', connectionNonce: 'x' });
+  assert.equal(store.redeemIfMatch(ticket).accountId, 'ana');
+});
+
+test('un nonce de distinto largo no rompe (comparación constante)', () => {
+  const store = createTicketStore();
+  const { ticket } = store.issue({ accountId: 'ana', studioId: 'st_x', connectionNonce: createConnectionNonce() });
+  assert.equal(store.redeemIfMatch(ticket, { connectionNonce: '' }), null);
+  assert.equal(store.redeemIfMatch(ticket, { connectionNonce: 'x'.repeat(500) }), null);
+  assert.equal(store.size(), 1);
+});

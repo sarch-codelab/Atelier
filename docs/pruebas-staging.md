@@ -325,30 +325,55 @@ el valor en los logs del relay.
 
 ---
 
-## Resumen para devolver
+## Resultados: tabla breve
 
-Copia esta tabla y complétala. Lo que falte, se queda en «pendiente»:
+Una línea por prueba. Se marca **PASA** solo con evidencia adjunta. Lo que no se
+ejecutó queda como **pendiente**, no como pase.
 
-| Prueba | Resultado | Evidencia |
-| --- | --- | --- |
-| A1 login web | | |
-| A2 state web | | |
-| A3 verifier web | | |
-| A4 código reusado | | |
-| B1 login nativo | | |
-| B2 puerto ocupado | | |
-| B3 puerto dinámico | | |
-| C1 sin PKCE | | |
-| C2 PKCE plain | | |
-| C3 canje desde otra máquina | | |
-| D1 ID token en el relay | | |
-| D2 access token de otra app | | |
-| E1–E5 correo verificado | | |
-| F verificador caído | | |
-| G1–G4 expiración y revocación | | |
-| H1–H4 aislamiento | | |
-| I1–I4 ticket | | |
-| J logs | | |
+| # | Prueba | Qué decide | Estado |
+| --- | --- | --- | --- |
+| A1 | Login web | que el cliente web y el consentimiento funcionan | pendiente |
+| A2 | `state` incorrecto (web) | que el cliente rechaza respuestas cruzadas | pendiente |
+| A3 | `code_verifier` incorrecto (web) | que el proveedor exige PKCE | pendiente |
+| A4 | Código reutilizado | que un código es de un solo uso | pendiente |
+| B1 | Login nativo | **acepta `127.0.0.1:45871` exacto y `token_endpoint_auth_method: none`** | pendiente |
+| B2 | Puerto ocupado | que no se manda un redirect no registrado | pendiente |
+| B3 | Puerto dinámico | **si el proveedor cumple RFC 8252 §7.3** — decide el redirect definitivo | pendiente |
+| C1 | Autorizar sin PKCE | que un cliente público no entra sin PKCE | pendiente |
+| C2 | `code_challenge_method=plain` | riesgo a documentar si el proveedor lo permite | pendiente |
+| C3 | Canje desde otra máquina | que PKCE protege el código de verdad | pendiente |
+| D1 | ID token contra el relay | que el relay solo acepta access tokens | pendiente |
+| D2 | Access token de otra app | que el `client_id` se comprueba | pendiente |
+| E1 | Consentimiento sin verificar | **bloqueo de correo, puerta de producción** | pendiente |
+| E2 | `email_verified_at` nulo | 403 en el servidor, no en el `.exe` | pendiente |
+| E3 | Cuenta verificada | 200 | pendiente |
+| E4 | Escritura manual del campo | que el cliente no puede marcarse verificado | pendiente |
+| E5 | Verificación revocada | que no se renueva la sesión | pendiente |
+| F | Verificador caído | **falla cerrado**: sin verificación no hay sesión | pendiente |
+| G1 | Access token vencido | 401 | pendiente |
+| G2 | Refresh | 200 y rotación del refresh anterior | pendiente |
+| G3 | Revocación | cuánto tarda en dejar de valer (define caché) | pendiente |
+| G4 | Cierre en Atelier | 401 sin afectar otras sesiones | pendiente |
+| H1 | Ticket de Studio ajeno | 403 | pendiente |
+| H2 | Ticket cruzado entre cuentas | rechazado: la sala sale del ticket | pendiente |
+| H3 | Dos teléfonos, misma cuenta | ambos vivos a la vez | pendiente |
+| H4 | `sessionId` copiado | **riesgo conocido**: hoy no está atado al dispositivo | pendiente |
+| I1 | Ticket por URL (plan B) | primero abre, segundo cierra 4401 | pendiente |
+| I2 | Socket sin ticket | cierre 4408 a los ~5 s | pendiente |
+| I3 | Flood pre-auth | cierre 4409 al cuarto mensaje | pendiente |
+| I4 | Nonce | correcto abre; incorrecto **no quema** el ticket | pendiente |
+| J | Logs | ni `code`, ni tokens, ni ticket, ni `sessionId` | pendiente |
 
-Con eso, y solo con eso, Atelier puede decidir el redirect definitivo y pasar
-de propuesta a integración.
+Con eso, y solo con eso, Atelier decide el redirect definitivo y pasa de
+propuesta a integración. **Nada de esto autoriza a fusionar ni desplegar**: este
+guion mide el proveedor, no integra el relay.
+
+### Lo que este guion no cubre
+
+- **El relay real**: `scripts/relay-server.mjs` todavía no monta
+  `relay/account/*`. I1–I4 prueban la compuerta como pieza, no el servidor
+  desplegado.
+- **El `.exe` portable**: no hay binario de Electron en el entorno de
+  desarrollo; lo probado es el `.asar`.
+- **La consulta real de correo**: E1–E5 miden al proveedor; la función que
+  consulta `email_verified_at` hay que escribirla y probarla contra el relay.

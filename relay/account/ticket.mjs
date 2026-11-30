@@ -8,48 +8,60 @@
  * los subprotocolos. Es lo que corrigió la reseña del contrato: mandar
  * `Authorization` "en la cabecera del WebSocket" desde Field es imposible.
  *
- * Las alternativas habituales y por qué se descartan:
+ * Las alternativas y qué se hace con cada una:
  *
  *  - **Token en la URL (`?token=…`)**: termina en logs de acceso, en el
- *    `Referer`, en el historial y en las capturas del proxy. Nunca.
- *  - **Token en el primer mensaje**: el socket ya se abrió. En el relay hay que
- *    aceptar la conexión antes de saber quién es, mantenerla abierta sin
- *    autenticar y poner un temporizador de "autenticá o te cierro". Se puede,
- *    pero cualquier error ahí es una conexión anónima viva.
+ *    `Referer`, en el historial y en las capturas del proxy. **Descartado.**
+ *  - **Ticket en la primera trama** — *la vía principal*: el socket se abre sin
+ *    credencial, el cliente manda `{type:'auth', ticket, connectionNonce}` como
+ *    primer mensaje, y el relay **no procesa nada más** hasta validarlo (la
+ *    compuerta de `gate.mjs`: 5 s, 3 mensajes, y los pre-auth se descartan).
+ *    Costo: un socket anónimo existe durante esos milisegundos. Es el
+ *    intercambio que elegimos.
+ *  - **Ticket en la URL (`?ticket=…`)** — *se conserva por compatibilidad*, con
+ *    `redactTicket` y 30 s de vida. No es la vía de Field ni la de Studio si
+ *    pueden usar la primera trama. Queda como plan B para un cliente que no
+ *    pueda mandar el primer mensaje (un navegador muy viejo, un proxy que
+ *    bufferice el frames). Cualquier cliente nuevo usa la primera trama.
  *  - **Subprotocolo (`new WebSocket(url, ['bearer', token])`)**: el token viaja
- *    en una cabecera (`Sec-WebSocket-Protocol`) que sí queda en los logs y en
- *    los errores de algunos proxies; además los servidores lo reflejan de
- *    vuelta por diseño y no todos respetan el largo.
+ *    en `Sec-WebSocket-Protocol`, que sí queda en logs y en errores de algunos
+ *    proxies, y varios servidores lo reflejan de vuelta por diseño. Descartado.
  *
  * ## La solución: ticket de corta duración y un solo uso
  *
- * 1. Field tiene un **access token** de InfiniHon (lo obtuvo con PKCE).
- * 2. Lo canjea por un **ticket** en `POST /ticket` del relay, con el access
- *    token en la cabecera `Authorization` — una petición HTTP normal, donde sí
- *    se permiten cabeceras y `fetch` no la escribe en ningún log.
- * 3. El relay valida el access token (firma, `iss`, `aud`, `exp`, `scope`) y
- *    emite un ticket opaco: 32 bytes aleatorios, **30 segundos** de vida, un
- *    solo uso, atado a la cuenta y al Studio.
- * 4. Field abre `wss://…/ws?ticket=<ticket>`. El ticket en la URL es aceptable
- *    *porque deja de ser un secreto reutilizable*: quien lo lea cinco minutos
- *    después no puede hacer nada, y si lo usa primero, el dueño lo ve fallar.
- *    Aun así el relay no lo registra en logs.
- * 5. El relay canjea el ticket (lo borra atómicamente), deriva cuenta y
- *    Studio, y recién entonces completa el handshake del WebSocket.
+ * 1. El cliente tiene un **access token** de InfiniHon (lo obtuvo con PKCE).
+ * 2. Lo canjea por un **ticket** en el endpoint del relay, con el access token
+ *    en la cabecera `Authorization` — una petición HTTP normal, donde sí se
+ *    permiten cabeceras y `fetch` no la escribe en ningún log.
+ * 3. El relay valida el access token (firma, `iss`, `aud`, `exp`) y emite un
+ *    ticket opaco: 32 bytes aleatorios, **30 segundos** de vida, un solo uso,
+ *    atado a la cuenta, al Studio **y a la sesión del servicio**.
+ * 4. El cliente abre el WebSocket **sin ticket en la URL** y manda el ticket en
+ *    la primera trama. La URL no lleva nada reutilizable ni identificable.
+ * 5. El relay canjea el ticket (lo borra atómicamente), comprueba el nonce y
+ *    recién entonces el socket tiene cuenta y Studio.
  *
  * Este módulo es la parte pura: genera, guarda y canjea tickets en memoria. La
  * emisión (que exige validar el access token) y el handshake están en el
  * servidor; acá no hay red ni endpoints.
- *
+
  * ## Por qué no se usa el ID token
  *
  * El ID token dice *quién es el usuario* para el cliente que lo pidió (`aud` =
  * `client_id`). El relay no es ese cliente: es un servicio distinto. Lo que el
- * relay necesita es un token que lo autorice **a él**, y eso es el access
- * token con `aud: 'authenticated'` y el `scope` del Studio. Aceptar el ID token
- * en el relay daría a cualquier app a la que el usuario le haya dado login un
- * pase directo a los Studios. Se rechaza por audiencia y por tipo (ver
- * `verifyJwt({ kind: 'access' })` en `oidc.mjs`).
+ * relay necesita es un token que lo autorice **a él**, y eso es el access token
+ * con `aud: 'authenticated'` y el `client_id` de la app de Atelier. Aceptar el
+ * ID token en el relay daría a cualquier app a la que el usuario le haya dado
+ * login un pase directo a los Studios. Se rechaza por audiencia y por tipo (ver
+ * `relay/account/verify.mjs`, que es el que valida el relay).
+ *
+ * ## Permisos: los pone el servicio, no el token
+ *
+ * **No hay scopes personalizados.** InfiniHon (Supabase Auth) solo admite los
+ * scopes estándar de OIDC (`openid`, `email`, `profile`, …). Qué Studios ve una
+ * cuenta y quién puede escribir en ellos lo decide **el servicio Atelier**, con
+ * sus propias tablas, y se refleja en el ticket. Por eso acá no se busca un
+ * `scope: 'studio:<id>'` en el token: no existe y no depende del proveedor.
  */
 
 import crypto from 'node:crypto';
@@ -117,18 +129,81 @@ export function createTicketStore({ ttlMs = TICKET_TTL_MS, now = Date.now } = {}
   }
 
   /**
-   * Canjea un ticket. Devuelve `null` si no existe, venció o ya se usó. El
-   * borrado es inmediato: no hay ventana para reusarlo ni siquiera en la misma
-   * petición.
+   * Mide la longitud en tiempo constante y compara. Un `===` sobre el nonce
+   * filtra por temporización cuántos caracteres acertó el atacante; con 32
+   * caracteres aleatorios la ventana real es diminuta, pero el costo de hacerlo
+   * bien es cero.
    */
-  function redeem(value) {
+  function safeEqual(a, b) {
+    const left = Buffer.from(String(a || ''), 'utf8');
+    const right = Buffer.from(String(b || ''), 'utf8');
+    if (left.length !== right.length) return false;
+    return crypto.timingSafeEqual(left, right);
+  }
+
+  /**
+   * Mira un ticket **sin consumirlo**. Existe para que la compuerta pueda
+   * comprobar el nonce *antes* de gastar el ticket: si lo gastara primero, un
+   * atacante que leyera la URL del handshake podría quemar el ticket del
+   * cliente legítimo mandando un nonce equivocado. Es un ataque de denegación
+   * barato, y se evita separando mirar de canjear.
+   *
+   * La comprobación atómica vive en `redeemIfMatch`: `peek` + `redeem` por
+   * separado tiene una carrera (entre los dos pasos otro socket podría
+   * canjearlo). Nada que llame a `peek` debe consumir después; se usa `peek`
+   * solo para descartar rápido, y `redeemIfMatch` para la decisión real.
+   *
+   * Devuelve `null` si no existe o venció. Un ticket vencido **no** se borra
+   * acá: lo hace `purge`.
+   */
+  function peek(value, { connectionNonce } = {}) {
     if (typeof value !== 'string' || !value) return null;
     const record = tickets.get(value);
-    // Se borra incluso si venció: así una copia del ticket no gana por
-    // reintentar después (el registro ya no existe).
+    if (!record || record.expiresAt <= now()) return null;
+    // Si el llamador pide comprobar el nonce, se comprueba acá: el ticket
+    // sigue vivo y utilizable cuando el nonce no coincide.
+    if (connectionNonce !== undefined && record.connectionNonce && !safeEqual(record.connectionNonce, connectionNonce)) {
+      return null;
+    }
+    return {
+      accountId: record.accountId,
+      studioId: record.studioId,
+      deviceId: record.deviceId,
+      kind: record.kind,
+      sessionId: record.sessionId,
+    };
+  }
+
+  /**
+   * Comprobación y consumo **atómicos**: devuelve el registro solo si el ticket
+   * existe, no venció, ni se usó, **y** cumple la condición. Si la condición
+   * falla, el ticket **no se gasta**.
+   *
+   * `connectionNonce` es la condición que importa: si el ticket exige un nonce
+   * y no coincide, se devuelve `null` y el ticket sigue disponible para su
+   * dueño. Un `undefined` significa «no comprobar el nonce» (lo usa la vía URL,
+   * donde el relay ya conoce el nonce porque lo generó para ese socket).
+   *
+   * Todo ocurre en una sola vuelta del bucle de eventos de Node: entre la
+   * lectura y el borrado no puede intercalarse otro socket, así que no hay
+   * ventana de doble canje ni de nonce malo que queme un ticket válido.
+   */
+  function redeemIfMatch(value, { connectionNonce } = {}) {
+    if (typeof value !== 'string' || !value) return null;
+    const record = tickets.get(value);
     if (!record) return null;
+    if (record.used || record.expiresAt <= now()) {
+      // Vencido o ya usado: se borra y no hay nada que devolver. Un ticket
+      // vencido no debe quedar en memoria esperando un reloj que ya pasó.
+      tickets.delete(value);
+      return null;
+    }
+    if (connectionNonce !== undefined && record.connectionNonce && !safeEqual(record.connectionNonce, connectionNonce)) {
+      // Nonce incorrecto: **no** se borra. El ticket legítimo sigue valiendo.
+      return null;
+    }
+    record.used = true;
     tickets.delete(value);
-    if (record.used || record.expiresAt <= now()) return null;
     return {
       accountId: record.accountId,
       studioId: record.studioId,
@@ -137,6 +212,19 @@ export function createTicketStore({ ttlMs = TICKET_TTL_MS, now = Date.now } = {}
       sessionId: record.sessionId,
       connectionNonce: record.connectionNonce,
     };
+  }
+
+  /**
+   * Canjea un ticket. Devuelve `null` si no existe, venció o ya se usó. El
+   * borrado es inmediato: no hay ventana para reusarlo ni siquiera en la misma
+   * petición.
+   *
+   * Sin condición de nonce: esta es la forma histórica y la que usa la vía URL.
+   * Para la vía primera trama se usa `redeemIfMatch`, que no gasta el ticket si
+   * el nonce no coincide.
+   */
+  function redeem(value) {
+    return redeemIfMatch(value);
   }
 
   /**
@@ -210,23 +298,38 @@ export function createTicketStore({ ttlMs = TICKET_TTL_MS, now = Date.now } = {}
     return tickets.size;
   }
 
-  return { issue, redeem, size, openSession, getSession, issueForSession, closeSession, sessionCount };
+  return {
+    issue,
+    peek,
+    redeem,
+    redeemIfMatch,
+    size,
+    openSession,
+    getSession,
+    issueForSession,
+    closeSession,
+    sessionCount,
+  };
 }
 
 /**
  * De dónde saca el relay el ticket en una petición de upgrade.
  *
- * Se prioriza la query (`?ticket=`) porque es lo único que el navegador puede
- * mandar. La cabecera se acepta para clientes nativos (Atelier Studio) y para
- * pruebas, pero no es la vía de Field.
+ * **Plan B, no el camino normal.** El camino normal es: el socket se abre con
+ * la URL limpia y el ticket llega en la primera trama (`gate.mjs`). Un socket
+ * que llega sin ticket en la URL **no se rechaza**: entra con la compuerta
+ * cerrada hasta que mande el `auth`.
  *
- * Dos detalles que importan y no son obvios:
+ * Esta función existe solo para los clientes que no pueden mandar el primer
+ * mensaje (o para depurar). Debe usarse con una bandera de configuración que
+ * **no** esté activada por defecto, y con la URL redactada en todos los logs.
  *
- *  - **Solo la query**: el resto de los parámetros se ignoran. Un cliente no
- *    puede "colar" una cuenta o un Studio por la URL; esos datos salen del
- *    ticket, no de lo que mande el socket.
- *  - **`decodeURIComponent` seguro**: un `%` suelto en la URL no debe tirar el
- *    upgrade con una excepción justo cuando hay que aceptar o rechazar.
+ * Cuando se usa, solo la query y la cabecera: el resto de los parámetros se
+ * ignoran. Un cliente no puede «colar» una cuenta o un Studio por la URL; esos
+ * datos salen del ticket, no de lo que mande el socket.
+ *
+ * Y `decodeURIComponent` va dentro de `try`: un `%` suelto en la URL no debe
+ * tirar el upgrade con una excepción justo cuando hay que aceptar o rechazar.
  */
 export function ticketFromUpgrade({ url = '', headers = {} } = {}) {
   try {
@@ -239,6 +342,9 @@ export function ticketFromUpgrade({ url = '', headers = {} } = {}) {
   } catch {
     /* URL rara: se sigue con la cabecera */
   }
+  // Cabecera: solo la puede mandar un cliente nativo (Electron, Node). El
+  // navegador no puede, y `Sec-WebSocket-Protocol` se descartó por filtrarse
+  // en logs y en errores de proxies.
   const header = headers['x-atelier-ticket'];
   if (typeof header === 'string' && /^[A-Za-z0-9_-]{20,64}$/.test(header)) {
     return { value: header, source: 'header' };

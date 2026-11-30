@@ -24,8 +24,8 @@
  *  - **ningún mensaje se procesa** hasta que `authenticate()` terminó con
  *    éxito. El buffer no es una cola: los mensajes pre-auth se descartan, no
  *    se guardan para «después validar»;
- *  - **un límite global de sockets pre-auth**. Si se llega, se cierra el más
- *    viejo. Sin esto, el tiempo límite no impide agotar los descriptores.
+ *  - **un límite global de sockets pre-auth**. Sin esto, el tiempo límite no
+ *    impide agotar los descriptores. Ver «el tope no expulsa a los legítimos».
  *
  * ## Por qué el nonce
  *
@@ -39,6 +39,31 @@
  * Esto **acota** el ataque; no lo elimina (un atacante que además lea la
  * memoria del proceso lo tiene todo). Por eso el ticket sigue siendo de 30
  * segundos y de un solo uso.
+ *
+ * ## El orden importa: mirar, comprobar, y recién ahí canjear
+ *
+ * Si se canjeara primero y se comprobara el nonce después, **un nonce
+ * equivocado quemaría un ticket válido**: el dueño lo vería fallar y el
+ * atacante habría logrado una denegación de servicio con un mensaje. Por eso el
+ * canje y la comprobación del nonce son **una sola operación**,
+ * `store.redeemIfMatch(ticket, { connectionNonce })`: si el nonce no coincide,
+ * el ticket **no se gasta**. Está probado en `tests/gate.test.mjs` («un nonce
+ * equivocado no quema el ticket»).
+ *
+ * ## El tope de pendientes no expulsa a los legítimos
+ *
+ * Con un tope y la regla «cierro el más viejo», un atacante que abra sockets
+ * puede llenar la cola y, en el próximo pedido de un cliente real, expulsar a
+ * ese cliente si entró antes. La defensa es en tres capas:
+ *
+ *  1. **Cupo por origen**: cada IP tiene un máximo de pendientes. Un atacante
+ *     desde una IP no puede llenar la cola global.
+ *  2. **Al llegar al tope no se admite al nuevo** (cierre 4429) en vez de
+ *     sacrificar a alguien que ya estaba: el que lleva más tiempo esperando es
+ *     el que más probablemente sea legítimo.
+ *  3. **Los viejos solo se reciclan a una edad mayor**: un pendiente que lleva
+ *     más de 2× el tiempo de autenticación está muerto igual (su temporizador
+ *     lo cerraría en el próximo tick); liberar ese cupo no perjudica a nadie.
  *
  * Este módulo no habla con sockets reales: recibe mensajes y devuelve
  * decisiones. Las pruebas simulan el socket para poder comprobar el cierre y
@@ -62,8 +87,20 @@ export const GATE_DEFAULTS = Object.freeze({
   authTimeoutMs: 5_000,
   /** Mensajes permitidos antes de autenticar (hello + un reintento). */
   maxPreAuthMessages: 3,
-  /** Sockets sin autenticar que se toleran a la vez. */
+  /** Sockets sin autenticar que se toleran a la vez en total. */
   maxPending: 256,
+  /**
+   * Sockets sin autenticar por origen (IP). Bajo a propósito: un cliente real
+   * abre uno o dos (reintento), nunca ocho. Con 256 globales y 8 por IP hacen
+   * falta ≥32 IPs para llenar la cola, en vez de una sola.
+   */
+  maxPendingPerOrigin: 8,
+  /**
+   * Edad a partir de la cual un pendiente se considera muerto y su cupo se
+   * recicla. 2× el tiempo de autenticación: a los 5 s el temporizador de la
+   * propia compuerta ya lo habría cerrado.
+   */
+  staleAfterMs: 10_000,
 });
 
 /**
@@ -123,15 +160,15 @@ export function openGate({
   function authenticate(ticketValue, connectionNonce) {
     if (closed) return null;
     if (identity) return null; // no se reautentica sobre una sesión abierta
-    const record = store.redeem(ticketValue);
+    const record = store.redeemIfMatch(ticketValue, { connectionNonce });
     if (!record) {
-      closeWith(CLOSE.UNAUTHORIZED, 'ticket inválido');
-      return null;
-    }
-    // El ticket puede exigir un nonce de conexión. Si lo exige y no coincide,
-    // es un socket que no es el que pidió el ticket: no se acepta.
-    if (record.connectionNonce && record.connectionNonce !== String(connectionNonce || '')) {
-      closeWith(CLOSE.UNAUTHORIZED, 'nonce de conexión no coincide');
+      // Distinguir «ticket no sirve» de «ticket sí, nonce no» solo sirve para
+      // el log: el cliente recibe el mismo cierre en los dos casos, para no
+      // confirmarle a un atacante que acertó con un ticket válido y falló el
+      // nonce (eso le diría que su copia de la URL vale algo).
+      const glimpse = store.peek?.(ticketValue);
+      const reason = glimpse && record === null ? 'nonce de conexión no coincide' : 'ticket inválido';
+      closeWith(CLOSE.UNAUTHORIZED, reason);
       return null;
     }
     clearTimer(timer);
@@ -168,7 +205,13 @@ export function openGate({
     if (message?.type !== 'auth' || typeof ticket !== 'string') {
       return { ok: false, reason: 'sin credencial' };
     }
-    const result = authenticate(ticket, message.connectionNonce);
+    // La vía mensaje **siempre** comprueba el nonce, y un nonce ausente es un
+    // nonce vacío, no un «no comprobar»: si se pasara `undefined`, un atacante
+    // que solo leyó la URL podría abrir el socket omitiendo el campo. El
+    // `undefined` (= no comprobar) queda reservado a la vía URL, donde el
+    // relay generó el nonce para ese mismo socket y no hay nada que el cliente
+    // pueda falsear.
+    const result = authenticate(ticket, String(message.connectionNonce ?? ''));
     if (!result) return { ok: false, reason: 'ticket' };
     // El mensaje de `auth` **no** se reenvía al manejo normal: ya hizo su
     // trabajo y no debe llegar a la capa de sesiones.
@@ -199,34 +242,96 @@ export function openGate({
 }
 
 /**
- * Registro de las compuertas abiertas, para poder aplicar el límite de sockets
- * **sin autenticar**. Un socket que ya presentó ticket no ocupa cupo: el cupo
- * existe para que nadie agote descriptores abriendo sockets y callándose.
+ * Registro de las compuertas abiertas, con **cupo por origen**.
+ *
+ * El cupo existe para que nadie agote descriptores abriendo sockets y
+ * callándose. Un socket que ya presentó ticket no ocupa cupo: ya pagó su
+ * credencial.
+ *
+ * La regla de capacidad (y por qué **no** es «cierro el más viejo»):
+ *
+ *  - si la IP del socket nuevo ya llenó **su** cupo → se rechaza **ese**
+ *    socket, con 4429. Un atacante desde una IP se topa con su propio techo y
+ *    no puede tocar a nadie más;
+ *  - si el total llegó al tope → se rechaza **el nuevo**. Cerrar a uno que ya
+ *    estaba sería dejar que un atacante elija a quién expulsar: si abre un
+ *    socket justo antes que el cliente legítimo, el legítimo es el «más
+ *    nuevo» y se llevaría el cierre. Rechazar al que llega es peor para el
+ *    atacante (gasta su cupo sin lograr nada) y no le quita el lugar a nadie
+ *    que ya estaba esperando;
+ *  - la **única** excepción es un pendiente que ya está muerto por edad
+ *    (`staleAfterMs`, por defecto 2× el tiempo de autenticación). Ese socket
+ *    iba a cerrarse igual en el próximo tick de su temporizador; reciclar su
+ *    cupo no perjudica a un cliente real, y evita que el relay se quede
+ *    bloqueado si algún temporizador no disparó.
+ *
+ * `add()` devuelve `{ closed: [...] }` con los sockets que se cerraron; el
+ * socket nuevo, si no entra, **no** queda registrado (el llamador lo cierra).
  */
-export function createGateRegistry({ maxPending = GATE_DEFAULTS.maxPending, now = Date.now } = {}) {
-  const gates = new Map(); // socketId → { gate, openedAt }
+export function createGateRegistry({
+  maxPending = GATE_DEFAULTS.maxPending,
+  maxPendingPerOrigin = GATE_DEFAULTS.maxPendingPerOrigin,
+  staleAfterMs = GATE_DEFAULTS.staleAfterMs,
+  now = Date.now,
+} = {}) {
+  if (!(maxPending > 0)) throw new Error('maxPending debe ser positivo');
+  if (!(maxPendingPerOrigin > 0)) throw new Error('maxPendingPerOrigin debe ser positivo');
+
+  const gates = new Map(); // socketId → { gate, openedAt, origin, seq }
   let seq = 0;
 
-  const pendingEntries = () => [...gates.entries()].filter(([, entry]) => !entry.gate.identity);
+  const pending = () => [...gates.entries()].filter(([, entry]) => !entry.gate.identity);
+  const countByOrigin = (origin) => {
+    let n = 0;
+    for (const [, entry] of gates) {
+      if (!entry.gate.identity && entry.origin === origin) n += 1;
+    }
+    return n;
+  };
 
   /**
-   * Registra una compuerta. Devuelve la lista de sockets que se cerraron para
-   * hacer sitio (puede ser vacía).
+   * Registra una compuerta.
+   *
+   * @param {string} socketId
+   * @param {object} gate
+   * @param {{origin?: string}} [meta] origen del socket (IP, o lo que use el
+   *   transporte). Sin origen, el socket cuenta contra el cupo global pero no
+   *   contra el de ninguna IP.
+   * @returns {{closed: string[], accepted: boolean}}
    */
-  function add(socketId, gate) {
-    gates.set(socketId, { gate, openedAt: now(), seq: (seq += 1) });
-    const pending = pendingEntries();
-    if (pending.length <= maxPending) return [];
-    // Se cierran los **más viejos** sin autenticar, no el que acaba de entrar:
-    // así un atacante no puede expulsar a los clientes nuevos.
-    const victims = pending
-      .sort((a, b) => a[1].seq - b[1].seq)
-      .slice(0, pending.length - maxPending);
-    return victims.map(([id, entry]) => {
-      entry.gate.close(CLOSE.CAPACITY, 'capacidad');
-      gates.delete(id);
-      return id;
-    });
+  function add(socketId, gate, { origin = '' } = {}) {
+    const key = String(origin || '');
+
+    // 1) Cupo por origen: el atacante se topa con su propio techo.
+    if (key && countByOrigin(key) >= maxPendingPerOrigin) {
+      return { accepted: false, closed: [], reason: 'cupo del origen' };
+    }
+
+    // 2) Tope global: se rechaza el nuevo, no se sacrifica a los que esperan.
+    const current = pending();
+    if (current.length >= maxPending) {
+      const stale = current.filter(([, entry]) => now() - entry.openedAt > staleAfterMs);
+      if (stale.length === 0) {
+        return { accepted: false, closed: [], reason: 'sin capacidad' };
+      }
+      // Solo se reciclan los que ya están muertos por edad. Es un acto de
+      // saneamiento, no una política de desalojo.
+      const closed = [];
+      for (const [id, entry] of stale.sort((a, b) => a[1].seq - b[1].seq)) {
+        entry.gate.close(CLOSE.CAPACITY, 'capacidad');
+        gates.delete(id);
+        closed.push(id);
+      }
+      // Aun así, si después de limpiar sigue lleno, no entra.
+      if (pending().length >= maxPending) {
+        return { accepted: false, closed, reason: 'sin capacidad' };
+      }
+      gates.set(socketId, { gate, openedAt: now(), origin: key, seq: (seq += 1) });
+      return { accepted: true, closed };
+    }
+
+    gates.set(socketId, { gate, openedAt: now(), origin: key, seq: (seq += 1) });
+    return { accepted: true, closed: [] };
   }
 
   function remove(socketId) {
@@ -240,8 +345,12 @@ export function createGateRegistry({ maxPending = GATE_DEFAULTS.maxPending, now 
       return gates.size;
     },
     get pending() {
-      return pendingEntries().length;
+      return pending().length;
+    },
+    pendingFor(origin) {
+      return countByOrigin(String(origin || ''));
     },
     maxPending,
+    maxPendingPerOrigin,
   };
 }

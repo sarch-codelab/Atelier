@@ -276,54 +276,62 @@ La API `WebSocket` del navegador **no permite mandar cabeceras**: solo acepta
 URL y subprotocolos. Por eso no se puede usar `Authorization` en el WebSocket
 desde Field.
 
-Alternativas descartadas:
+Vías evaluadas:
 
-| Vía | Por qué no |
+| Vía | Veredicto |
 | --- | --- |
-| `?token=<access token>` en la URL | Termina en logs de acceso, `Referer`, historial y proxies. Es reutilizable durante una hora. |
-| Cookie `HttpOnly` para el WebSocket | Field vive en `atelier-graphics.vercel.app` y el relay en otro origen: la cookie sería de terceros. **Safari en iOS bloquea todo cookie de terceros**, así que el respaldo en teléfono dejaría de funcionar. |
-| Primer mensaje después de abrir | El relay tiene que aceptar el socket antes de saber quién es; un error deja una conexión anónima viva. |
-| Subprotocolo `['bearer', token]` | Viaja en `Sec-WebSocket-Protocol`, que varios proxies registran; los servidores lo reflejan por diseño. |
+| `?token=<access token>` en la URL | **Descartada.** Termina en logs de acceso, `Referer`, historial y proxies, y es reutilizable durante una hora. |
+| Cookie `HttpOnly` para el WebSocket | **Descartada.** Field vive en `atelier-graphics.vercel.app` y el relay en otro origen: la cookie sería de terceros. **Safari en iOS bloquea todo cookie de terceros**, así que el respaldo en teléfono dejaría de funcionar. |
+| Subprotocolo `['bearer', token]` | **Descartada.** Viaja en `Sec-WebSocket-Protocol`, que varios proxies registran; los servidores lo reflejan por diseño. |
+| Primer mensaje después de abrir | **Elegida**, con las defensas de abajo. Su costo real —un socket anónimo durante milisegundos— se paga con la compuerta: 5 s, 3 mensajes, pre-auth descartados y cupo por IP. |
 
 **Diseño: ticket de 30 segundos, un solo uso, atado a la sesión.**
 
-Hay dos vías para llevarlo, y el relay acepta **las dos con la misma
-compuerta**:
+**La vía principal es la primera trama.** La URL se conserva como plan B para
+clientes que no puedan mandar el primer mensaje, y no está activada por defecto.
 
-| | **URL** (`?ticket=…`) | **Primera trama** |
+| | **Primera trama** (principal) | **URL** (plan B) |
 | --- | --- | --- |
-| Cómo viaja | Query del handshake | `{type:'auth', ticket, connectionNonce}` tras abrir |
-| Ventaja | Simple; el relay sabe con quién habla antes de aceptar | No toca la URL ni los logs |
-| Problema | La URL queda en logs, `Referer` e historial | El socket está abierto antes de validar: consumo sin credencial |
-| Mitigación | `redactTicket` + ticket de 30 s + atado a sesión | Compuerta: sin mensaje en 5 s → cierre 4408; 3 mensajes máx → 4409; tope global de sockets pendientes |
-| Nonce | No hace falta (el socket es el que pidió el ticket) | **Sí**: el relay genera el nonce, viaja en el ticket y el cliente lo demuestra en la primera trama |
+| Cómo viaja | `{type:'auth', ticket, connectionNonce}` como primer mensaje | Query del handshake |
+| La URL | Limpia: nada reutilizable ni identificable | Lleva el ticket |
+| Riesgo | El socket existe anónimo unos milisegundos | La URL queda en logs, `Referer` e historial |
+| Defensa | Compuerta: 5 s, 3 mensajes, pre-auth descartados, cupo por IP | `redactTicket` + 30 s de vida |
+| Nonce | **Obligatorio** (un nonce ausente cuenta como vacío y falla) | No aplica |
 
-Por qué el nonce importa en la vía «primera trama»: el ticket igual viaja en la
-URL **del handshake**, así que un atacante que pueda leerla (sniffer TLS local,
-proxy con logs) podría conectarse primero. Con nonce, ve la URL pero **no** la
-primera trama, que va cifrada hacia el servidor. Acota el ataque; no lo elimina.
+Por qué el nonce es obligatorio en la vía mensaje: el ticket igual viaja en la
+URL del handshake, así que quien la lea podría conectar antes. Con nonce, ve la
+URL pero no el nonce. Un campo **ausente** se trata como nonce vacío, no como
+«no comprobar»: si no, bastaría con omitirlo para saltarse la comprobación
+(bug que introduje y que ahora cubre una prueba).
 
-El relay nace **cerrado**: no hay sesión, ni sala, ni cuenta hasta que el
-ticket se canjea. Y los mensajes pre-auth **no se guardan para después**: se
-descartan y se cuentan (`relay/account/gate.mjs`, 12 pruebas).
+Por qué la comprobación y el canje son **una sola operación**
+(`store.redeemIfMatch`): si se canjeara primero y se mirara el nonce después,
+un nonce equivocado **quemaría un ticket válido**. El atacante habría logrado
+una denegación de servicio con un mensaje. Ahora, con nonce incorrecto el ticket
+no se gasta y su dueño entra normalmente. Hay dos pruebas, y comprobé que
+fallan si se reintroduce el orden antiguo.
 
-Pasos, iguales en las dos vías:
+Sobre la cola de pendientes: **no se cierra el más viejo**. Un atacante que
+llena la cola podría expulsar al cliente que entró justo antes que él. En su
+lugar: cupo por IP (8), al llegar al tope se rechaza **el nuevo** (4429), y solo
+se reciclan los pendientes que ya están muertos por edad (2× el tiempo de
+autenticación). Ocho pruebas de abuso lo cubren.
+
+Pasos, en la vía principal:
 
 1. El cliente tiene `sessionId` de §7.2.
 2. `POST /atelier/ticket` con el `sessionId` **y el access token otra vez**. El
-   relay revalida el token (no confía en el `sessionId` solo, por si fue
-   robado) y comprueba que la cuenta sea la dueña de la sesión y del Studio.
+   relay revalida el token y comprueba que la cuenta sea dueña de la sesión y
+   del Studio.
 3. Ticket opaco (32 bytes), 30 segundos, un uso, atado a
-   `cuenta + studio + dispositivo + sessionId` (+ `connectionNonce` en la vía
-   mensaje).
-4. El cliente conecta por la vía elegida.
-5. El relay borra el ticket antes de mirarlo → 401 si no existe, venció o ya se
-   usó. Con el ticket canjeado obtiene la sesión y recién ahí el handshake
-   queda completo.
+   `cuenta + studio + dispositivo + sessionId + connectionNonce`.
+4. El cliente abre el WebSocket con la URL limpia y manda el `auth`.
+5. El relay canjea y comprueba el nonce en una operación atómica. Si falla, el
+   ticket sigue vivo para su dueño.
 
-**Lo que el ticket no resuelve**: la carrera. Si el atacante lo usa antes que el
-cliente legítimo, gana el socket. La ventana es de 30 segundos y el canal es
-TLS. Por eso el daño se acota con §8.1.
+**Lo que el ticket no resuelve**: la carrera. Si el atacante canjea *antes* que
+el cliente legítimo y acierta el nonce, gana el socket. La ventana es de 30
+segundos y el canal es TLS; por eso el daño se acota con §8.1.
 
 ### 8.1 El ticket solo abre el socket; no autoriza escrituras
 
@@ -579,12 +587,12 @@ Todo probado **contra un proveedor de referencia local**, no contra InfiniHon.
 | --- | --- | --- |
 | `electron/account/oidc.mjs` | discovery, login PKCE con redirect fijo, `state`, `nonce`, canje, verificación del ID token contra el JWKS, refresh, puertos alternativos | 12 |
 | `relay/account/verify.mjs` | validación de tokens: firma, `iss`, `aud`, `exp`, `typ`; distinción ID/access | 9 |
-| `relay/account/ticket.mjs` | sesión de Atelier con `sessionId` rotado, tickets de un uso atados a sesión, `connectionNonce`, redacción de logs | 20 |
+| `relay/account/ticket.mjs` | sesión de Atelier con `sessionId` rotado, tickets de un uso atados a sesión, `connectionNonce`, canje atómico (`peek`/`redeemIfMatch`), redacción de logs | 26 |
 | `relay/account/policy.mjs` | correo verificado consultado del lado del relay, **falla cerrado** en ocho situaciones | 9 |
-| `relay/account/gate.mjs` | compuerta del WebSocket: nada antes del ticket, cierre por tiempo, flood y capacidad | 12 |
-| `tests/package.test.mjs` | qué viaja en el `.exe`, que el relay no viaje, y que el staging se ejecute | 7 |
+| `relay/account/gate.mjs` | compuerta del WebSocket: nada antes del ticket, cierre por tiempo, flood, cupo por IP y pruebas de abuso | 22 |
+| `tests/package.test.mjs` | qué viaja en el `.exe`, que el relay no viaje, que el staging se ejecute, y el icono | 10 |
 
-Total: **69 pruebas** en los módulos de cuentas y empaquetado.
+Total: **88 pruebas** en los módulos de cuentas y empaquetado.
 
 ### 15.1 Qué corre dónde (y por qué importa)
 
@@ -627,26 +635,32 @@ está comprobado** hasta que alguien corra `npm run pack` en Windows y abra el
 `.exe` resultante. El `.asar` demuestra el contenido y la resolución de rutas,
 no el instalador.
 
-### 15.2 El ticket en la URL: qué queda expuesto
+### 15.2 El ticket: vía principal y vía de compatibilidad
 
-Es la parte más delicada, porque la URL es el peor lugar para una credencial.
-Lo que se hizo para acotarlo:
+**La vía principal ya no usa la URL.** El socket se abre limpio y el ticket llega
+en la primera trama. El socket no tiene identidad hasta que el relay lo valida,
+y los mensajes que llegan antes **se descartan, no se guardan para después**.
 
-- el ticket **no es un token de identidad**: es opaco, de 30 segundos, un solo
-  uso, y no abre nada por sí mismo;
-- la URL **solo aporta el ticket**: cuenta, Studio y dispositivo salen del
-  canje, nunca de la query. Un `?studioId=otro` no hace nada;
-- el valor se valida por forma (base64url de 20–64 caracteres) antes de
-  canjearlo: basura, `%` suelto o 100 caracteres no llegan al almacén;
-- el relay lo **borra antes de mirarlo**: reintentar no lo revive;
-- está atado a una sesión, así que **un ticket robado no autoriza escrituras**
-  (§8.1): el `sessionId` viaja en el cuerpo del mensaje;
-- `redactTicket` cubre la URL, los formularios y las cabeceras.
+| | Primera trama | URL (plan B) |
+| --- | --- | --- |
+| Se activa por defecto | sí | **no** |
+| La URL lleva algo | no | el ticket, 30 s |
+| Lo que acota el riesgo | compuerta: 5 s, 3 mensajes, cupo por IP, nonce obligatorio | `redactTicket`, forma validada, un solo uso |
 
-Lo que **no** se resuelve: si el atacante lo usa primero, gana el socket (30 s,
-TLS). Y el ticket aparece en la URL del cliente mientras vive. Por eso no se
-promete más de lo que es: no es una sesión, es la llave de un socket durante
-medio minuto.
+Tres detalles que costaron una corrección cada uno:
+
+1. **El nonce ausente no es «no comprobar».** Un `connectionNonce` que falta se
+   trata como vacío y falla. Si se tratara como ausente, bastaba omitir el campo
+   para saltarse la comprobación.
+2. **El orden canje/comprobación.** Antes se canjeaba y luego se comparaba el
+   nonce: un nonce equivocado quemaba un ticket válido (denegación gratuita para
+   el atacante). Ahora es una sola operación, `redeemIfMatch`.
+3. **El tope no expulsa a los legítimos.** El registro ya no cierra «el más
+   viejo»: rechaza al nuevo y aplica cupo por IP, para que nadie use la cola
+   como forma de expulsar a un cliente real.
+
+En la vía URL el valor se valida por forma (base64url de 20–64) antes de tocar
+el almacén; cuenta, Studio y dispositivo salen del canje, nunca de la query.
 
 ### 15.3 El callback de puerto fijo
 
@@ -680,15 +694,29 @@ guion**: sigue pendiente que InfiniHon demuestre que una cuenta sin verificar no
 puede llegar a `email_verified_at`, y que ese campo no se escribe desde el
 cliente.
 
-### 15.5 Lo que NO está implementado
+### 15.5 Lo que NO está implementado (y no se declara como si lo estuviera)
 
-- el relay no tiene `POST /atelier/session`, ni `POST /atelier/ticket`, ni la
-  tabla de cuentas y Studios: hoy autentica instalaciones con tokens propios;
-- no existe la consulta real a `profiles.email_verified_at` (la función que
-  recibe `policy.mjs` la tiene que armar el relay, con su credencial);
-- no hay Cliente OIDC contra el proveedor real: el de la prueba es local;
-- Field no tiene ni login ni sesión de Atelier;
-- no existe staging.
+Los módulos de esta sección están probados **como piezas**. Estas cinco cosas
+están sin hacer, y hasta que no estén, la integración no está terminada:
+
+1. **El relay real no usa esta compuerta todavía.** `scripts/relay-server.mjs`
+   es la versión de la fase 1 y no monta `relay/account/*`: no hay
+   `POST /atelier/session` ni `POST /atelier/ticket`. La compuerta y el ticket
+   existen y están probados, pero **no están conectados al servidor que se
+   despliega**. Eso es lo primero que falta.
+2. **La consulta de correo verificado no existe.** `policy.mjs` recibe una
+   función; la que consulta `profiles.email_verified_at` con credencial de
+   servicio la tiene que escribir y probar el relay. La política está probada
+   con datos; la consulta real, no.
+3. **El cliente OIDC real no se probó.** El de las pruebas es local, con su
+   propio JWKS. Falta contra el emisor de staging (y ver §15.1.1 y
+   [`pruebas-staging.md`](pruebas-staging.md)).
+4. **Field no tiene login ni sesión de Atelier**, ni el `auth` de primera trama.
+5. **El `.exe` portable no se probó**: no hay binario de Electron en este
+   entorno. Lo probado es el contenido del `.asar` y la ejecución del login
+   desde él.
+
+Y no existe staging, que es lo que desbloquea 2, 3 y el redirect definitivo.
 
 ### 15.6 Errores reales corregidos al escribir estas pruebas
 
