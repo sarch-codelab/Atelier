@@ -593,9 +593,10 @@ Todo probado **contra un proveedor de referencia local**, no contra InfiniHon.
 | `relay/account/client-ip.mjs` | IP real detrás de un proxy de confianza; cabecera ignorada sin él; validación de forma | 11 |
 | `relay/relay/identity.mjs` | la bandera: qué socket entra a la compuerta y cuál sigue el camino de siempre | 13 |
 | `tests/relay-gate-e2e.test.mjs` | el relay real con WebSockets reales: nada antes del `auth`, timeout, nonce, reuso, capacidad | 15 |
+| `tests/identity-isolation.test.mjs` | una identidad no elige cuenta, Studio ni sala; el endpoint provisional no se enciende solo | 9 |
 | `tests/package.test.mjs` | qué viaja en el `.exe`, que el relay no viaje, que el staging se ejecute, y el icono | 10 |
 
-Total: **130 pruebas** en cuentas y empaquetado: 115 de los módulos más 15 con WebSockets reales contra el servidor.
+Total: **139 pruebas** en cuentas y empaquetado, todas contra el código real (las de relay levantan el servidor).
 
 ### 15.1 Qué corre dónde (y por qué importa)
 

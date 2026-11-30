@@ -41,6 +41,13 @@ Field ya mandando `auth`, y hoy **no lo manda**.
 | Atelier Studio (PC) como host | no | sigue por `/signal` con su token de instalación |
 | Cliente con cuentas (futuro) | sí | `/account`, compuerta obligatoria |
 
+> **`/signal` no aplica la autorización por cuenta.** Con la bandera encendida,
+> esa ruta sigue como siempre: token de instalación o secreto de desarrollo, y
+> el teléfono entra con `hello` + código. La compuerta **no la mira**. Se
+> mantiene así por compatibilidad con Field; no es la vía de producción con
+> cuentas. Ver [`contrato-field.md`](contrato-field.md) §7, donde además está
+> medido el riesgo de la sala pública.
+
 Un caso que la ruta deja explícito y hay que decidir antes de producción: la PC
 y el teléfono de una **misma** sesión de cuentas terminan en caminos distintos
 (host en `/signal`, teléfono en `/account`). Hoy eso funciona porque el relay
@@ -113,6 +120,14 @@ nuevo: eso dejaría que un atacante elija a quién expulsar.
 ## 7. Lo que sigue pendiente — separado, y sin adornos
 
 Estas cuatro cosas **no** están hechas. Ninguna prueba local las reemplaza.
+
+### El enlace de salas de Field (nuevo, prioridad alta)
+- El QR público lleva la sala de la instalación, pero la página del teléfono no
+  lee ese token: manda `hello` sin `room` y el relay lo manda a la sala pública.
+  Con un host con token de instalación, no se encuentran. Ver
+  [`contrato-field.md`](contrato-field.md) §0.
+- Un socket sin credencial entra hoy a la sala pública y el host recibe
+  `phone-joined`. Medido, no supuesto.
 
 ### InfiniHon real
 - No hay staging. No hay `client_id` definitivos, ni redirect decidido.

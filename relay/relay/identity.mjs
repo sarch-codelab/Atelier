@@ -47,6 +47,20 @@
  * nonce: un ticket leído de la URL no puede demostrar que quien lo presenta es
  * quien lo pidió. Solo existe para depurar y para un cliente que no pueda
  * mandar la primera trama; queda registrada su uso.
+ *
+ * ## El endpoint provisional, aislado
+ *
+ * `POST /atelier/ticket` **no autentica con InfiniHon**: se apoya en el secreto
+ * de desarrollo que este relay ya acepta como acceso total. Por eso exige una
+ * segunda bandera, `ATELIER_DEV_TICKET_ENDPOINT=1`, además de la principal. Sin
+ * ella responde 404 aunque la compuerta esté encendida. En producción **no se
+ * enciende**: cuando exista la validación real del access token, el endpoint
+ * deja de ser provisional y esta bandera desaparece.
+ *
+ * Y lo que el endpoint **no** acepta: ni `accountId` ni `studioId` elegidos por
+ * el cliente como autoridad. El `studioId` tiene que ser un Studio que la cuenta
+ * del llamador tenga permitido; hoy, en modo desarrollo, la única cuenta es la
+ * del secreto y la lista de Studios permitidos es explícita.
  */
 
 import { resolveClientIp } from '../account/client-ip.mjs';
@@ -67,6 +81,14 @@ import { createConnectionNonce, createTicketStore, ticketFromUpgrade } from '../
 export function createIdentitySurface({
   enabled = false,
   urlTicket = false,
+  /** Habilita `POST /atelier/ticket`. Apagada; solo para pruebas. */
+  devTicketEndpoint = false,
+  /**
+   * Studios que la cuenta del secreto de desarrollo puede usar. En modo
+   * desarrollo la cuenta es `dev` y solo puede entrar a las salas de esta
+   * lista: evita que el endpoint provisional se convierta en «cualquier sala».
+   */
+  devAllowedStudios = [],
   trustedProxies = [],
   log = () => {},
   /** `(socketId, code, reason) => void`: cierra el socket real. */
@@ -152,9 +174,28 @@ export function createIdentitySurface({
     return { gate, socketId };
   };
 
+  /**
+   * ¿Puede esta cuenta emitir un ticket para este Studio?
+   *
+   * Es **el** punto de autorización del servicio. Hoy solo existe la cuenta de
+   * desarrollo, acotada a `devAllowedStudios`. Cuando esté la integración real,
+   * acá se consulta la tabla de Studios de la cuenta. Un ticket para un Studio
+   * que la cuenta no tiene es un 403, no un ticket.
+   */
+  function canUseStudio(accountId, studioId) {
+    const studio = String(studioId || '');
+    if (!studio) return false;
+    if (String(accountId) === DEV_ACCOUNT_ID) {
+      return devAllowedStudios.map(String).includes(studio);
+    }
+    return false;
+  }
+
   return {
     enabled,
     urlTicket,
+    devTicketEndpoint,
+    canUseStudio,
     accountPath,
     admit,
     /** ¿Este upgrade pide el protocolo de cuentas? */
@@ -174,6 +215,9 @@ export function createIdentitySurface({
   };
 }
 
+/** La única cuenta que existe hoy: la del secreto de desarrollo. */
+export const DEV_ACCOUNT_ID = 'dev';
+
 /** Lee la bandera del entorno o de los argumentos. Apagada por defecto. */
 export function readGateFlags({ env = process.env, args = [] } = {}) {
   const hasFlag = (name) => args.includes(`--${name}`);
@@ -181,6 +225,11 @@ export function readGateFlags({ env = process.env, args = [] } = {}) {
   return {
     enabled: envOn('ATELIER_ACCOUNT_GATE') || hasFlag('account-gate'),
     urlTicket: envOn('ATELIER_ACCOUNT_URL_TICKET') || hasFlag('account-url-ticket'),
+    devTicketEndpoint: envOn('ATELIER_DEV_TICKET_ENDPOINT') || hasFlag('dev-ticket-endpoint'),
+    devAllowedStudios: String(env.ATELIER_DEV_STUDIOS || '')
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean),
     trustedProxies: String(env.ATELIER_TRUSTED_PROXIES || '')
       .split(',')
       .map((item) => item.trim())

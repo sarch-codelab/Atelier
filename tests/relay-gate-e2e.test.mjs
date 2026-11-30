@@ -165,7 +165,12 @@ test('bandera apagada: ?ticket= en la URL se ignora por completo', async () => {
 
 let relayOn;
 before(async () => {
-  relayOn = await startRelay({ ATELIER_ACCOUNT_GATE: '1' });
+  relayOn = await startRelay({
+    ATELIER_ACCOUNT_GATE: '1',
+    // El endpoint de tickets es doble bandera: provisional, solo pruebas.
+    ATELIER_DEV_TICKET_ENDPOINT: '1',
+    ATELIER_DEV_STUDIOS: 'st_canal1,st_x,atelier-phone',
+  });
 });
 after(async () => {
   await stopRelay(relayOn);
@@ -287,8 +292,10 @@ test('sin secreto no se emiten tickets', async () => {
 });
 
 test('un ticket sin Studio se rechaza (no hay ticket genérico)', async () => {
+  // Ahora se rechaza antes de emitir, con 403: la cuenta no tiene ese Studio
+  // (no hay ninguno), así que no hay ni ticket que canjear.
   const respuesta = await mintTicket(relayOn.port, { accountId: 'ana' });
-  assert.equal(respuesta.status, 400);
+  assert.equal(respuesta.status, 403);
 });
 
 test('camino completo por WebSocket real: auth, y recién ahí señalización', async () => {

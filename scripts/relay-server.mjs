@@ -316,6 +316,8 @@ const gateFlags = readGateFlags({ env: process.env, args });
 const identity = createIdentitySurface({
   enabled: gateFlags.enabled,
   urlTicket: gateFlags.urlTicket,
+  devTicketEndpoint: gateFlags.devTicketEndpoint,
+  devAllowedStudios: gateFlags.devAllowedStudios,
   trustedProxies: gateFlags.trustedProxies,
   log,
   onKick: (socketId, code, reason) => {
@@ -480,9 +482,12 @@ const handleHttp = (req, res) => {
    * ticket no le sirve a nadie que solo haya leído la URL del handshake.
    */
   if (url.pathname === '/atelier/ticket' && req.method === 'POST') {
-    if (!gateFlags.enabled) {
+    // Doble bandera a propósito: la compuerta encendida no basta. Este endpoint
+    // es provisional (secreto de desarrollo, no access token) y no debe existir
+    // en producción por olvido.
+    if (!gateFlags.enabled || !gateFlags.devTicketEndpoint) {
       res.writeHead(404, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'compuerta apagada' }));
+      res.end(JSON.stringify({ ok: false, error: 'endpoint provisional apagado' }));
       return;
     }
     const auth = authenticateHost(req.headers.authorization);
@@ -506,9 +511,20 @@ const handleHttp = (req, res) => {
         return;
       }
       try {
+        // La cuenta **no** la elige el cliente: sale de quien se autenticó. En
+        // modo desarrollo es la cuenta del secreto; un `accountId` en el cuerpo
+        // se ignora a propósito.
+        const accountId = auth.dev ? 'dev' : auth.installId;
+        const studioId = String(payload.studioId || '');
+        if (!identity.canUseStudio(accountId, studioId)) {
+          res.writeHead(403, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, error: 'studio no autorizado para esta cuenta' }));
+          log('warn', 'ticket rechazado: studio no autorizado');
+          return;
+        }
         const issued = identity.mintTicket({
-          accountId: String(payload.accountId || auth.installId),
-          studioId: String(payload.studioId || ''),
+          accountId,
+          studioId,
           deviceId: String(payload.deviceId || ''),
           sessionId: String(payload.sessionId || ''),
         });
@@ -686,6 +702,14 @@ wss.on('connection', (ws, req) => {
 
     /* ---------------- host: registro con token ---------------- */
     if (message.type === 'register') {
+      // Un socket de cuentas no es un host: la autorización la dio el ticket,
+      // no un token de instalación. Aceptar `register` acá lo dejaría elegir la
+      // sala con `auth.installId`, que es justo el escape que se cerró arriba.
+      if (ws.atelierAccount) {
+        send(ws, { v: PROTOCOL, type: 'error', code: 'role_forbidden', message: 'socket de cuentas' });
+        closeSocket(ws, 4403, 'rol no permitido');
+        return;
+      }
       if (ws.atelierRole) {
         send(ws, { v: PROTOCOL, type: 'error', message: 'ya registrado' });
         return;
@@ -756,14 +780,36 @@ wss.on('connection', (ws, req) => {
     // canal y reenvía el JSON íntegro al host, que valida el código. Así el
     // relay no conoce códigos, ni sesiones, ni el contenido del contrato.
     if (ws.atelierRole === 'phone' || (!ws.atelierRole && message.type !== 'frame')) {
-      // La sala viene en el `hello`, escrita en el QR por la PC (campo `room`
-      // del token). El teléfono no conoce ningún secreto de host: la PC valida
-      // el código de un solo uso. Sin sala (modo desarrollo) se usa la pública.
-      const wanted = String(message.room || ws.atelierRoomHint || DEFAULT_ROOM)
-        .trim()
-        .slice(0, 64);
-      if (!ws.atelierRole && wanted) ws.atelierRoomHint = wanted;
-      const roomId = ws.atelierRoom || ws.atelierRoomHint || DEFAULT_ROOM;
+      // **Un socket con identidad solo entra a la sala de su ticket.** La sala
+      // del `hello` se ignora por completo: si se aceptara, una cuenta
+      // autenticada podría pedir la sala de otra y mirar su señalización. La
+      // sala es dato del ticket (lo decidió el relay al emitirlo), no una
+      // petición del cliente.
+      let roomId;
+      if (ws.atelierAccount) {
+        const permitida = String(ws.atelierAccount.studioId || '');
+        const pedida = String(message.room || '').trim().slice(0, 64);
+        if (pedida && pedida !== permitida) {
+          log('warn', `sala no autorizada: pidió otra distinta de la del ticket`);
+          send(ws, { v: PROTOCOL, type: 'error', code: 'room_forbidden', message: 'sala no autorizada' });
+          closeSocket(ws, 4403, 'sala no autorizada');
+          return;
+        }
+        if (!permitida) {
+          send(ws, { v: PROTOCOL, type: 'error', code: 'room_missing', message: 'el ticket no tiene sala' });
+          closeSocket(ws, 4403, 'ticket sin sala');
+          return;
+        }
+        roomId = permitida;
+      } else {
+        // Camino de siempre (sin cuentas): la sala sale del `hello`, escrito en
+        // el QR por la PC. El teléfono no conoce ningún secreto de host.
+        const wanted = String(message.room || ws.atelierRoomHint || DEFAULT_ROOM)
+          .trim()
+          .slice(0, 64);
+        if (!ws.atelierRole && wanted) ws.atelierRoomHint = wanted;
+        roomId = ws.atelierRoom || ws.atelierRoomHint || DEFAULT_ROOM;
+      }
       const room = rooms.get(roomId);
       if (!room || !room.host) {
         send(ws, { v: PROTOCOL, type: 'error', message: 'la PC no está conectada' });
