@@ -1,8 +1,11 @@
 # Cuentas InfiniHon: diseño sin QR ni códigos
 
-Estado: **propuesta**. No hay nada integrado contra un proveedor real ni contra
-Field. Este documento describe qué depende de quién y qué queda fijo por
-estándar.
+> **Estado: propuesta, no integración.** No hay staging, no hay endpoints
+> definitivos, y no hay nada probado contra InfiniHon ni contra Field. Lo único
+> probado es el código de este repositorio contra un proveedor de referencia
+> **local** y un cliente de prueba. No fusionar ni desplegar como si
+> funcionara; este documento describe qué depende de quién y qué queda fijo por
+> estándar.
 
 ## 1. El problema
 
@@ -228,7 +231,7 @@ Reglas:
 5. El relay **no** lee permisos de un claim. Así, revocar un Studio no espera a
    que venza un JWT.
 
-Implementado en `scripts/oidc.mjs`: `verifyJwt({ audience, kind })` rechaza
+Implementado en `electron/account/oidc.mjs`: `verifyJwt({ audience, kind })` rechaza
 `kind: 'access'` cuando el `typ` es de ID token y viceversa, y exige `exp` (un
 token sin vencimiento no pasa). Hay pruebas de que un ID token no vale como
 access token y al revés.
@@ -554,40 +557,105 @@ desplegados. Hasta entonces todo es cliente de referencia y pruebas locales.
 
 ## 15. Lo que ya está implementado (y lo que no)
 
-Implementado y probado **contra un proveedor de referencia local**, no contra
-InfiniHon:
+Todo probado **contra un proveedor de referencia local**, no contra InfiniHon.
 
-- `scripts/oidc.mjs`: discovery, login PKCE con redirect fijo, `state`,
-  `nonce`, canje, verificación de ID token contra el JWKS, refresh,
-  `verifyJwt` con distinción ID/access, puerto alternativo. **15 pruebas.**
-- `scripts/ticket.mjs`: emisión, canje de un solo uso, extracción en el
-  upgrade, redacción de logs, sesión de Atelier con `sessionId` rotado, cupo de
-  tickets y atadura ticket↔sesión. **15 pruebas.**
+| Módulo | Qué hace | Pruebas |
+| --- | --- | --- |
+| `electron/account/oidc.mjs` | discovery, login PKCE con redirect fijo, `state`, `nonce`, canje, verificación del ID token contra el JWKS, refresh, `verifyJwt` con distinción ID/access, puertos alternativos | 18 |
+| `electron/account/ticket.mjs` | emisión, canje de un solo uso, extracción en el upgrade (solo la query), redacción de logs, sesión de Atelier con `sessionId` rotado, cupo de tickets, atadura ticket↔sesión | 18 |
+| `electron/account/policy.mjs` | correo verificado consultado del lado del relay, **falla cerrado** en ocho situaciones | 9 |
+| `tests/package.test.mjs` | lo que viaja en el `.exe`: lee `build.files` real y comprueba los imports | 4 |
 
-Total: **30 pruebas** en esos dos módulos (la suite entera está en 159).
+### 15.1 Los módulos viven en `electron/`, no en `scripts/`
 
-**Lo que NO está implementado** y es la mayor parte del trabajo:
+`electron-builder` empaqueta solo lo que dice `build.files`: `dist/**`,
+`electron/**`, `package.json` y dos `node_modules`. **`scripts/` no se
+empaqueta.** Cuando moví el cliente OIDC a `scripts/` para "sacarlo del `.exe`",
+lo saqué de verdad: nadie lo importaba todavía, así que las pruebas seguían
+verdes y la app instalada habría fallado con `ERR_MODULE_NOT_FOUND` al primer
+login.
+
+La regla correcta, ahora explícita en un test:
+
+- lo que **corre en la PC** (login, sesión, tokens) va en `electron/` y **sí**
+  se empaqueta;
+- lo que **corre en el relay** (validar tokens, emitir tickets) no va acá;
+- un módulo que se comparte entre los dos se escribe sin dependencias de
+  `node_modules` y se duplica con una prueba que los compara, o se publica como
+  paquete. Hoy no hay ninguno compartido: el relay todavía no existe.
+
+`tests/package.test.mjs` lo verifica contra la configuración real, y comprobé
+que **falla** si se pone un módulo en `scripts/` (si no falla, no protege nada).
+
+### 15.2 El ticket en la URL: qué queda expuesto
+
+Es la parte más delicada, porque la URL es el peor lugar para una credencial.
+Lo que se hizo para acotarlo:
+
+- el ticket **no es un token de identidad**: es opaco, de 30 segundos, un solo
+  uso, y no abre nada por sí mismo;
+- la URL **solo aporta el ticket**: cuenta, Studio y dispositivo salen del
+  canje, nunca de la query. Un `?studioId=otro` no hace nada;
+- el valor se valida por forma (base64url de 20–64 caracteres) antes de
+  canjearlo: basura, `%` suelto o 100 caracteres no llegan al almacén;
+- el relay lo **borra antes de mirarlo**: reintentar no lo revive;
+- está atado a una sesión, así que **un ticket robado no autoriza escrituras**
+  (§8.1): el `sessionId` viaja en el cuerpo del mensaje;
+- `redactTicket` cubre la URL, los formularios y las cabeceras.
+
+Lo que **no** se resuelve: si el atacante lo usa primero, gana el socket (30 s,
+TLS). Y el ticket aparece en la URL del cliente mientras vive. Por eso no se
+promete más de lo que es: no es una sesión, es la llave de un socket durante
+medio minuto.
+
+### 15.3 El callback de puerto fijo
+
+Verificado sobre el valor real, no sobre el código:
+
+- el `redirect_uri` del canje es **idéntico** al del `authorize`;
+- tiene la forma exacta que se registra (`http://127.0.0.1:<puerto>/callback`,
+  sin barra final ni query);
+- si el puerto está ocupado, se usa el alternativo registrado; si ninguno está
+  libre, el error **dice cuáles se probaron**;
+- el puerto se libera al terminar el login (un login posterior no falla por un
+  servidor que quedó escuchando).
+
+Lo que **no** está probado: que el proveedor acepte ese redirect, y el puerto
+fijo no es la decisión final ([`redirect-escritorio.md`](redirect-escritorio.md)).
+
+### 15.4 El correo verificado
+
+`electron/account/policy.mjs` implementa la decisión que pidió Field: **si el
+relay no puede comprobar el correo, no hay sesión**. Ocho situaciones se
+rechazan con código estable (`sin_politica`, `sin_respuesta`,
+`correo_sin_verificar`); una sola pasa: fecha válida, en el pasado, con holgura
+de cinco minutos para deriva de reloj.
+
+Esto es la parte de Atelier. **No reemplaza la prueba de §5.1**: sigue
+pendiente que InfiniHon demuestre que una cuenta sin verificar no puede llegar
+a `email_verified_at`, y que ese campo no se puede escribir desde el cliente.
+
+### 15.5 Lo que NO está implementado
 
 - el relay no tiene `POST /atelier/session`, ni `POST /atelier/ticket`, ni la
   tabla de cuentas y Studios: hoy autentica instalaciones con tokens propios;
-- no hay nada que consulte el correo verificado;
+- no existe la consulta real a `profiles.email_verified_at` (la función que
+  recibe `policy.mjs` la tiene que armar el relay, con su credencial);
 - no hay Cliente OIDC contra el proveedor real: el de la prueba es local;
 - Field no tiene ni login ni sesión de Atelier;
 - no existe staging.
 
-Encontré y corregí tres errores reales al escribir estas pruebas:
+### 15.6 Errores reales corregidos al escribir estas pruebas
 
 1. `crypto.createPublicKey(jwk)` **no** interpreta un JWK sin
    `{ format: 'jwk' }`. Con JWKS reales, toda firma habría fallado.
-2. el chequeo de `KeyObject` usaba `type === 'public'`, pero un KeyObject tiene
-   `type: 'public' | 'private'`; mi propio parche lo rompió y la prueba lo
-   detectó.
+2. el chequeo de `KeyObject` usaba `type === 'public'`; el valor es
+   `instanceof KeyObject`.
 3. el JWKS se cacheaba para siempre: con rotación de claves la sesión moría.
-   Ahora vence a la hora y se recarga si llega un `kid` desconocido.
-4. el servidor loopback dejaba el proceso vivo: el keep-alive no lo cierra
-   `close()` y el temporizador de cinco minutos del callback nunca se limpiaba
-   si el login terminaba por otra vía. Ahora se cierran las conexiones y se
-   limpia el temporizador; el proceso sale en 0,3 s.
+4. el servidor loopback dejaba el proceso vivo (keep-alive) y el temporizador de
+   cinco minutos del callback nunca se limpiaba: fuga en cada login fallido.
+5. una excepción del navegador saltaba el cierre del servidor.
+6. los módulos de cuenta estaban fuera del paquete que se instala (§15.1).
 
 ## 16. Lo que NO haré sin avisar
 

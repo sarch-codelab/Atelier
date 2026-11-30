@@ -19,7 +19,7 @@ import {
   redactTicket,
   ticketFromUpgrade,
   TICKET_TTL_MS,
-} from '../scripts/ticket.mjs';
+} from '../electron/account/ticket.mjs';
 
 test('el ticket es opaco: 43 caracteres, sin datos legibles', () => {
   const store = createTicketStore();
@@ -72,12 +72,14 @@ test('no se emite ticket sin cuenta o sin Studio', () => {
 });
 
 test('el ticket se toma de la query (Field) y de la cabecera (nativo)', () => {
-  assert.deepEqual(ticketFromUpgrade({ url: '/ws?ticket=abc123&studioId=st_x' }), {
-    value: 'abc123',
+  // La forma es la real: base64url de 43 caracteres.
+  const ticket = 'A'.repeat(43);
+  assert.deepEqual(ticketFromUpgrade({ url: `/ws?ticket=${ticket}&studioId=st_x` }), {
+    value: ticket,
     source: 'query',
   });
-  assert.deepEqual(ticketFromUpgrade({ url: '/ws', headers: { 'x-atelier-ticket': 'abc123' } }), {
-    value: 'abc123',
+  assert.deepEqual(ticketFromUpgrade({ url: '/ws', headers: { 'x-atelier-ticket': ticket } }), {
+    value: ticket,
     source: 'header',
   });
   assert.deepEqual(ticketFromUpgrade({ url: '/ws' }), { value: '', source: '' });
@@ -186,6 +188,40 @@ test('redactTicket limpia también formularios, cabeceras y JWTs', () => {
   const jwt = `eyJ${'a'.repeat(30)}.${'b'.repeat(20)}.${'c'.repeat(20)}`;
   assert.equal(redactTicket(`token ${jwt}`).includes(jwt), false);
 
-  const ticketHeader = 'x-atelier-ticket: abc123';
-  assert.ok(!redactTicket(ticketHeader).includes('abc123'));
+  const ticketHeader = 'x-atelier-ticket: ' + 'B'.repeat(43);
+  assert.ok(!redactTicket(ticketHeader).includes('B'.repeat(43)));
+});
+
+/* ------------------------------------------------------------------ */
+/* El ticket en la URL: lo que queda expuesto y lo que no              */
+/* ------------------------------------------------------------------ */
+
+test('un ticket con forma inválida se rechaza sin romper el upgrade', () => {
+  // Basura, muy largo, con caracteres raros: ninguno debe pasar.
+  for (const basura of ['', 'corto', 'x'.repeat(100), 'a%2Fb', '../../etc/passwd', 'a b c']) {
+    assert.deepEqual(ticketFromUpgrade({ url: `/ws?ticket=${basura}` }), { value: '', source: '' });
+  }
+  // Una URL rota no debe tirar excepción: el relay tiene que poder rechazar.
+  assert.deepEqual(ticketFromUpgrade({ url: '%' }), { value: '', source: '' });
+});
+
+test('solo el ticket sale de la URL: el resto de los parámetros se ignora', () => {
+  // Si alguien intenta "colar" una cuenta o un Studio por query, no existe.
+  const { value, source } = ticketFromUpgrade({
+    url: '/ws?ticket=abcdefghijklmnopqrstuvwxyz&accountId=otro&studioId=st_ajeno',
+  });
+  assert.equal(value, 'abcdefghijklmnopqrstuvwxyz');
+  assert.equal(source, 'query');
+  const canje = createTicketStore();
+  const { ticket } = canje.issue({ accountId: 'ana', studioId: 'st_propio' });
+  // El Studio sale del ticket, no de la URL: no hay forma de pedir otro.
+  assert.equal(canje.redeem(ticket).studioId, 'st_propio');
+});
+
+test('redactTicket limpia la URL completa y deja lo útil para diagnosticar', () => {
+  const url = 'wss://relay.example/ws?ticket=abcdefghijklmnopqrstuvwxyz&studioId=st_canal1';
+  const safe = redactTicket(url);
+  assert.equal(safe.includes('abcdefghijklmnopqrstuvwxyz'), false, 'el ticket no debe quedar en el log');
+  assert.ok(safe.includes('st_canal1'), 'el Studio sí sirve para diagnosticar');
+  assert.ok(safe.includes('relay.example'), 'el host sí sirve para diagnosticar');
 });

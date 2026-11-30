@@ -205,19 +205,32 @@ export function createTicketStore({ ttlMs = TICKET_TTL_MS, now = Date.now } = {}
  * De dónde saca el relay el ticket en una petición de upgrade.
  *
  * Se prioriza la query (`?ticket=`) porque es lo único que el navegador puede
- * mandar. La cabecera se acepta para clientes nativos y pruebas, pero no es la
- * vía de Field.
+ * mandar. La cabecera se acepta para clientes nativos (Atelier Studio) y para
+ * pruebas, pero no es la vía de Field.
+ *
+ * Dos detalles que importan y no son obvios:
+ *
+ *  - **Solo la query**: el resto de los parámetros se ignoran. Un cliente no
+ *    puede "colar" una cuenta o un Studio por la URL; esos datos salen del
+ *    ticket, no de lo que mande el socket.
+ *  - **`decodeURIComponent` seguro**: un `%` suelto en la URL no debe tirar el
+ *    upgrade con una excepción justo cuando hay que aceptar o rechazar.
  */
 export function ticketFromUpgrade({ url = '', headers = {} } = {}) {
   try {
     const parsed = new URL(url, 'http://127.0.0.1');
     const fromQuery = parsed.searchParams.get('ticket');
-    if (fromQuery) return { value: fromQuery, source: 'query' };
+    // Un ticket válido es base64url: 43 caracteres, sin `%` ni espacios.
+    if (fromQuery && /^[A-Za-z0-9_-]{20,64}$/.test(fromQuery)) {
+      return { value: fromQuery, source: 'query' };
+    }
   } catch {
     /* URL rara: se sigue con la cabecera */
   }
   const header = headers['x-atelier-ticket'];
-  if (typeof header === 'string' && header) return { value: header, source: 'header' };
+  if (typeof header === 'string' && /^[A-Za-z0-9_-]{20,64}$/.test(header)) {
+    return { value: header, source: 'header' };
+  }
   return { value: '', source: '' };
 }
 

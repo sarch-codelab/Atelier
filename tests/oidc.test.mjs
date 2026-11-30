@@ -25,7 +25,7 @@ import {
   createNativeOidcClient,
   decodeJwtPayload,
   verifyJwt,
-} from '../scripts/oidc.mjs';
+} from '../electron/account/oidc.mjs';
 
 const ISSUER = 'https://id.infinihon.test';
 const CLIENT_ID = 'atelier-studio-native';
@@ -69,9 +69,14 @@ beforeEach(() => {
   issuedCodes = new Map();
   tokenEndpointCalls = [];
   receivedSecrets = [];
+  lastAuthorizeUrl = '';
+  lastTokenBody = '';
 });
 
 let pendingNonce = '';
+/** Lo último que el cliente mandó, para comprobarlo tal cual. */
+let lastAuthorizeUrl = '';
+let lastTokenBody = '';
 
 function startProvider({ tokenStatus = 200, omitPkceCheck = false } = {}) {
   return new Promise((resolve) => {
@@ -109,6 +114,7 @@ function startProvider({ tokenStatus = 200, omitPkceCheck = false } = {}) {
           body += chunk;
         });
         req.on('end', () => {
+          lastTokenBody = body;
           const params = new URLSearchParams(body);
           tokenEndpointCalls.push(Object.fromEntries(params));
           if (params.get('client_secret')) receivedSecrets.push(params.get('client_secret'));
@@ -171,6 +177,7 @@ function startProvider({ tokenStatus = 200, omitPkceCheck = false } = {}) {
  */
 function fakeBrowser({ tamperState = false, challengeOverride = '', nonceOverride = '' } = {}) {
   return async (authorizationUrl) => {
+    lastAuthorizeUrl = authorizationUrl;
     const url = new URL(authorizationUrl);
     const redirect = url.searchParams.get('redirect_uri');
     const state = url.searchParams.get('state');
@@ -468,4 +475,56 @@ test('si no hay ningún puerto, el error dice cuáles se probaron', async () => 
   } finally {
     await new Promise((resolve) => blocker.close(resolve));
   }
+});
+
+test('el redirect_uri del canje es idéntico al del authorize', async () => {
+  // El proveedor compara el redirect por igualdad exacta: si el authorize manda
+  // uno y el canje manda otro (aunque sea el mismo puerto escrito distinto),
+  // falla. Se comprueba sobre el valor real, no sobre el código.
+  const client = makeClient(fakeBrowser(), { nonceFactory: () => 'nonce-redirect' });
+  const result = await client.login();
+  assert.equal(result.ok, true, `${result.error} ${JSON.stringify(result.detail)}`);
+
+  const authorizeUrl = new URL(lastAuthorizeUrl);
+  const delAuthorize = authorizeUrl.searchParams.get('redirect_uri');
+  const delCanje = new URLSearchParams(lastTokenBody).get('redirect_uri');
+
+  assert.ok(delAuthorize, 'el authorize debe llevar redirect_uri');
+  assert.equal(delCanje, delAuthorize, 'el canje debe repetir el mismo redirect_uri');
+  // Forma exacta que se registra en el proveedor: sin barra final, sin query.
+  assert.match(delAuthorize, /^http:\/\/127\.0\.0\.1:\d+\/callback$/);
+  assert.equal(new URL(delAuthorize).port, String(new URL(delAuthorize).port));
+});
+
+test('el puerto del callback es el que se registró, no uno efímero', async () => {
+  const probe = http.createServer();
+  await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const fixed = probe.address().port;
+  await new Promise((resolve) => probe.close(resolve));
+
+  const client = makeClient(fakeBrowser(), {
+    redirectPort: fixed,
+    nonceFactory: () => 'nonce-puerto-fijo',
+  });
+  const result = await client.login();
+  assert.equal(result.ok, true, `${result.error} ${JSON.stringify(result.detail)}`);
+  const redirect = new URL(lastAuthorizeUrl).searchParams.get('redirect_uri');
+  assert.equal(redirect, `http://127.0.0.1:${fixed}/callback`);
+});
+
+test('el puerto fijo se libera al terminar el login', async () => {
+  const probe = http.createServer();
+  await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const fixed = probe.address().port;
+  await new Promise((resolve) => probe.close(resolve));
+
+  const client = makeClient(fakeBrowser(), { redirectPort: fixed, nonceFactory: () => 'n' });
+  await client.login();
+  // Si quedó escuchando, este bind falla: el login siguiente se rompería.
+  const again = http.createServer();
+  await new Promise((resolve, reject) => {
+    again.once('error', reject);
+    again.listen(fixed, '127.0.0.1', resolve);
+  });
+  await new Promise((resolve) => again.close(resolve));
 });
