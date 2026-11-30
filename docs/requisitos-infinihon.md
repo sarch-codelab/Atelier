@@ -82,12 +82,19 @@ cambiar, mejor saberlo ahora.
 
 ### 6. Verificación de correo
 
-Ustedes tienen un flujo propio de código de 6 dígitos y
-`mailer_autoconfirm = true`.
+Revisamos sus funciones: `verify-email-code` **no bloquea el inicio de sesión**,
+solo escribe `profiles.email_verified_at`. Como `mailer_autoconfirm = true`,
+para Supabase el correo está confirmado y el ID token saldría con
+`email_verified: true` aunque la persona no haya pasado por su código.
 
-**Pregunta:** ¿un usuario con el correo sin verificar puede iniciar sesión? ¿El
-ID token trae `email_verified: false` en ese caso? Necesitamos decidir si
-Atelier exige correo verificado para conectar un Studio.
+Así que no podemos usar `email_verified` del token para decidir el acceso.
+
+**Pregunta / pedido:** ¿pueden hacer que la pantalla de consentimiento OAuth
+exija `profiles.email_verified_at` antes de aprobar? Es una condición de su UI,
+no de nuestro código, y evita que un registro sin verificar llegue a un Studio.
+
+**Pregunta:** ¿la verificación por código debe pasar antes o después del
+consentimiento?
 
 ### 7. Renovación y cierre de sesión
 

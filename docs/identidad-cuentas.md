@@ -102,9 +102,27 @@ Ahora son pocas cosas, y son de configuración más que de desarrollo:
 | 3 | **Cliente público nativo** para Atelier Studio: `client_type: public`, `token_endpoint_auth_method: none`, redirect **exacto** `http://127.0.0.1:45871/callback` | El redirect no admite comodines e incluye el puerto. Por eso el puerto es fijo, no efímero (ver §6). |
 | 4 | **Cliente público web** para Field: `public`, `none`, redirect exacto a la página de callback de Field | Mismo motivo. |
 | 5 | **Confirmar el emisor canónico** (`https://<ref>.supabase.co/auth/v1`) y que el discovery sea el de producción | Si más adelante ponen dominio propio, el `iss` cambia y hay que actualizarlo en ambos clientes. |
-| 6 | **Política de verificación de correo**: si `email_verified` es requisito para entrar a Atelier | Afecta si un usuario recién registrado puede conectar antes de verificar. |
+| 6 | **Decisión de producto sobre el correo verificado**, no un cambio técnico (ver §5.1) | Nadie sin verificar debería poder conectar un Studio. |
 | 7 | **Revocación / cierre de sesión**: cuánto tarda en invalidarse un access token revocado | Define si el relay puede cachear la validación o debe consultar `userinfo`/sesión. |
 | 8 | **Confirmar compatibilidad del flujo nativo**: que acepten un `redirect_uri` loopback **con puerto fijo** y `token_endpoint_auth_method: none` | Es lo que hay que probar con un cliente real; hoy no lo puedo afirmar. |
+
+### 5.1 El correo verificado: lo que ya averigüé
+
+Revisando sus funciones, la verificación **no bloquea el inicio de sesión**: el
+código de 6 dígitos solo escribe `profiles.email_verified_at`. La sesión ya
+existe antes (`mailer_autoconfirm = true` en Supabase). Y como para Supabase el
+correo está confirmado, el ID token del OAuth Server saldría con
+`email_verified: true` **aunque la persona no haya pasado por su código**.
+
+Consecuencia práctica: **Atelier no puede confiar en `email_verified`** para
+decidir si alguien entra. Si se exige correo verificado, el relay tiene que
+consultar `profiles.email_verified_at` del usuario, y para eso necesita una
+lectura con la clave de servicio (nunca en el `.exe`), o que el consentimiento
+no se muestre hasta que el correo esté verificado en su flujo.
+
+Recomendación: que el consentimiento OAuth exija
+`profiles.email_verified_at` antes de aprobar. Es una condición de su UI, no
+nuestro código, y evita que un registro sin verificar llegue a un Studio.
 
 Lo que **no** les pido: que agreguen Studios al token, que creen endpoints
 propios, ni que implementen OIDC desde cero.
@@ -148,6 +166,10 @@ Reglas:
 
 1. **Studio y Field usan el ID token solo para saber quién entró.** Verifican
    firma, `aud = su client_id` y `nonce`. No lo mandan a ningún lado.
+   **No hay scopes personalizados** en Supabase (solo `openid`, `email`,
+   `profile`, `phone`): no se piden permisos tipo `atelier:relay`. La
+   autorización de qué Studio puede abrir cada cuenta vive en la tabla del
+   relay, no en el scope del token.
 2. **El relay solo acepta access tokens.** Comprueba `aud = authenticated`,
    `typ` de access, firma, `iss` y `exp`, y que el `client_id` sea uno de los
    clientes registrados para Atelier. Un ID token presentado al relay se
