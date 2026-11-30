@@ -1,0 +1,802 @@
+From c03c25ca94055e69d35bcd3c56ac4e252eba2f48 Mon Sep 17 00:00:00 2001
+From: sarch-codelab <275322961+sarch-codelab@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 02:04:06 +0000
+Subject: [PATCH] =?UTF-8?q?Atelier=20Phone:=20cliente=20real=20del=20contr?=
+ =?UTF-8?q?ato=20v1=20(WebRTC=20+=20vinculaci=C3=B3n)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+La página era una maqueta: no abría WebSocket ni WebRTC. Ahora `src/atelier.js`
+implementa el contrato de Atelier Phone v1 y `main.jsx` lo usa.
+
+- Vinculación por QR (`#pt=` base64url) o por código + servicio wss://.
+- Hello/welcome, oferta→respuesta, candidatos ICE, reinicio con pcId nuevo
+  (cambio de cámara o micrófono), tally (pgm), cierre y errores terminales.
+- Sesión en sessionStorage para reconectar con `resume` al volver de segundo
+  plano; backoff 1.5 s → 15 s; aviso al volver la red.
+- Métricas reales de `getStats` (deltas de bitrate y pérdida, FPS, resolución,
+  RTT, batería) enviadas cada 2 s; nada inventado si el navegador no lo da.
+- Panel «TU TRANSMISIÓN» con estado real del enlace y botón de desconectar.
+
+`vite build` pasa. Falta la prueba con cámara en un teléfono físico.
+---
+ src/atelier.js | 664 +++++++++++++++++++++++++++++++++++++++++++++++++
+ src/main.jsx   |  28 ++-
+ src/style.css  |  17 ++
+ 3 files changed, 703 insertions(+), 6 deletions(-)
+ create mode 100644 src/atelier.js
+
+diff --git a/src/atelier.js b/src/atelier.js
+new file mode 100644
+index 0000000..b4659dd
+--- /dev/null
++++ b/src/atelier.js
+@@ -0,0 +1,664 @@
++/**
++ * ATELIER PHONE — integración con Atelier PC (contrato v1).
++ *
++ * Este módulo no dibuja nada: mantiene el WebSocket de señalización, responde
++ * las ofertas WebRTC de la PC y publica el estado/tally/métricas a la interfaz.
++ * La PC es siempre la oferente; el teléfono solo responde y, si cambia de
++ * cámara o de red, PIDE una renegociación (`signal/restart`).
++ *
++ * Contrato completo: docs/atelier-phone.md del repositorio de Atelier.
++ *
++ * Reglas que no se rompen:
++ *  - nada de estados ni métricas inventadas: los estados salen del WebSocket y
++ *    del `RTCPeerConnection`, las métricas de `getStats`;
++ *  - la sesión (sessionId+token) vive solo en memoria mientras la pestaña esté
++ *    abierta, y en `sessionStorage` para sobrevivir una recarga;
++ *  - el teléfono nunca crea ofertas.
++ */
++
++const PROTOCOL_VERSION = 1;
++const MAX_MESSAGE_BYTES = 256 * 1024;
++const RESUME_KEY = 'atelier.phone.session.v1';
++
++/** Estados públicos (los mismos que muestra el operador). */
++export const LINK_STATES = Object.freeze([
++  'esperando',
++  'conectando',
++  'conectado',
++  'reconectando',
++  'desconectado',
++]);
++
++const STATE_LABEL = Object.freeze({
++  esperando: 'Esperando a Atelier',
++  conectando: 'Conectando',
++  conectado: 'Conectado',
++  reconectando: 'Reconectando',
++  desconectado: 'Desconectado',
++});
++
++/** Errores del contrato que cierran la sesión. */
++const TERMINAL_ERRORS = new Set(['bad_code', 'code_used', 'code_expired', 'code_locked', 'resume_failed', 'capacity']);
++
++/* ------------------------------------------------------------------ */
++/* QR / enlace profundo                                               */
++/* ------------------------------------------------------------------ */
++
++/** base64url → objeto. Devuelve null si el token no es válido. */
++export function parsePairingToken(token) {
++  if (typeof token !== 'string' || !token.trim()) return null;
++  try {
++    const normalized = token.trim().replace(/-/g, '+').replace(/_/g, '/');
++    const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
++    const binary = atob(padded);
++    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
++    const parsed = JSON.parse(new TextDecoder().decode(bytes));
++    if (!parsed || parsed.v !== PROTOCOL_VERSION) return null;
++    if (typeof parsed.ws !== 'string' || !/^wss?:\/\//i.test(parsed.ws)) return null;
++    if (typeof parsed.code !== 'string' || !parsed.code.trim()) return null;
++    return {
++      v: PROTOCOL_VERSION,
++      ws: parsed.ws,
++      code: parsed.code.trim(),
++      label: typeof parsed.label === 'string' ? parsed.label.slice(0, 80) : '',
++    };
++  } catch {
++    return null;
++  }
++}
++
++/**
++ * Lee `#pt=<token>` (o `?pt=`) de la URL. No se acepta un `ws` en el hash sin
++ * token firmado: el servicio elige el destino.
++ */
++export function parsePairingHash(href) {
++  try {
++    const url = new URL(href);
++    const match = `${url.hash}${url.search}`.match(/[#?&]pt=([A-Za-z0-9_-]+)/);
++    if (!match) return null;
++    return parsePairingToken(match[1]);
++  } catch {
++    return null;
++  }
++}
++
++/* ------------------------------------------------------------------ */
++/* Sesión                                                             */
++/* ------------------------------------------------------------------ */
++
++function readStoredSession() {
++  try {
++    const raw = sessionStorage.getItem(RESUME_KEY);
++    if (!raw) return null;
++    const parsed = JSON.parse(raw);
++    if (!parsed || typeof parsed.sessionId !== 'string' || typeof parsed.token !== 'string') return null;
++    return parsed;
++  } catch {
++    return null;
++  }
++}
++
++function writeStoredSession(session) {
++  try {
++    if (!session) sessionStorage.removeItem(RESUME_KEY);
++    else sessionStorage.setItem(RESUME_KEY, JSON.stringify(session));
++  } catch {
++    /* modo privado: la sesión vive solo en memoria */
++  }
++}
++
++/* ------------------------------------------------------------------ */
++/* Métricas del teléfono (emisor)                                    */
++/* ------------------------------------------------------------------ */
++
++const round = (value, decimals = 0) => {
++  const factor = 10 ** decimals;
++  return Math.round(value * factor) / factor;
++};
++
++/**
++ * Convierte un reporte `getStats` en el objeto `stats` del contrato, con los
++ * campos que el navegador realmente informa. Lo que no existe queda afuera.
++ */
++export function statsFromReport(report, previous = null, now = Date.now(), batteryPercent = null) {
++  let outboundVideo = null;
++  let outboundAudio = null;
++  let remoteVideo = null;
++  let codec = null;
++  report.forEach((entry) => {
++    if (entry.type === 'outbound-rtp' && entry.kind === 'video') outboundVideo = entry;
++    if (entry.type === 'outbound-rtp' && entry.kind === 'audio') outboundAudio = entry;
++    if (entry.type === 'remote-inbound-rtp' && entry.kind === 'video' && !remoteVideo) remoteVideo = entry;
++  });
++  const video = outboundVideo;
++  const audio = outboundAudio;
++  if (!video && !audio) return null;
++
++  if (video?.codecId) {
++    const codecStat = report.get(video.codecId);
++    const mime = codecStat && typeof codecStat.mimeType === 'string' ? codecStat.mimeType : '';
++    if (mime) codec = mime.toLowerCase().includes('h264') ? 'H.264' : mime.split('/')[1]?.toUpperCase() || null;
++  }
++
++  const bytes = (video?.bytesSent || 0) + (audio?.bytesSent || 0);
++  const packets = (video?.packetsSent || 0) + (audio?.packetsSent || 0);
++  const lostReported = typeof remoteVideo?.packetsLost === 'number' ? remoteVideo.packetsLost : null;
++
++  const stats = {
++    fps: typeof video?.framesPerSecond === 'number' ? round(video.framesPerSecond, 1) : undefined,
++    width: typeof video?.frameWidth === 'number' ? video.frameWidth : undefined,
++    height: typeof video?.frameHeight === 'number' ? video.frameHeight : undefined,
++    framesSent: typeof video?.framesSent === 'number' ? video.framesSent : undefined,
++    framesDropped: typeof video?.framesDropped === 'number' ? video.framesDropped : undefined,
++    packetsSent: packets || undefined,
++    rttMs: typeof remoteVideo?.roundTripTime === 'number' ? round(remoteVideo.roundTripTime * 1000) : undefined,
++    codec: codec || undefined,
++  };
++
++  // Bitrate y pérdida se calculan sobre deltas entre muestras; sin muestra
++  // anterior no se publica un número inventado.
++  if (previous && now > previous.at) {
++    const seconds = (now - previous.at) / 1000;
++    const deltaBytes = bytes - previous.bytes;
++    if (deltaBytes >= 0 && seconds > 0) stats.bitrateKbps = round((deltaBytes * 8) / seconds / 1000);
++    if (lostReported != null && previous.lost != null) {
++      const deltaLost = lostReported - previous.lost;
++      const deltaPackets = packets - previous.packets;
++      if (deltaLost >= 0 && deltaPackets > 0) {
++        stats.lossPercent = round(Math.min(100, (deltaLost / (deltaLost + deltaPackets)) * 100), 2);
++      }
++    }
++  }
++  if (typeof batteryPercent === 'number' && batteryPercent >= 0 && batteryPercent <= 100) {
++    stats.batteryPercent = round(batteryPercent);
++  }
++
++  const next = { at: now, bytes, packets, lost: lostReported };
++  for (const key of Object.keys(stats)) if (stats[key] === undefined) delete stats[key];
++  return { stats: Object.keys(stats).length ? stats : null, next };
++}
++
++/* ------------------------------------------------------------------ */
++/* Controlador                                                        */
++/* ------------------------------------------------------------------ */
++
++/**
++ * Crea el controlador de conexión. La interfaz se suscribe con `subscribe`.
++ *
++ * @param {object} options
++ * @param {(kind: 'info'|'warn'|'error', text: string) => void} [options.log]
++ */
++export function createAtelierLink(options = {}) {
++  const listeners = new Set();
++  const log = typeof options.log === 'function' ? options.log : () => {};
++  const now = () => Date.now();
++
++  let ws = null;
++  let pc = null;
++  let pcId = '';
++  let localStream = null;
++  let iceServers = [];
++  let retry = 0;
++  let retryTimer = null;
++  let statsTimer = null;
++  let lastSample = null;
++  let closedByUser = false;
++  let helloSent = false;
++  let pendingRestart = false;
++  let generation = 0;
++  let batteryPercent = null;
++
++  let snapshot = {
++    phase: 'sin-sesion', // sin-sesion | vinculando | esperando | conectando | conectado | reconectando | desconectado | error
++    state: 'desconectado',
++    detail: '',
++    label: '',
++    onAir: false,
++    scene: '',
++    metrics: null,
++    phoneStats: null,
++    session: null,
++    wsUrl: '',
++    secure: false,
++    lastError: null,
++    iceServers: [],
++    connectedAt: 0,
++  };
++
++  const emit = (patch = {}) => {
++    snapshot = { ...snapshot, ...patch };
++    for (const listener of [...listeners]) {
++      try {
++        listener(snapshot);
++      } catch {
++        /* la interfaz no debe romper el enlace */
++      }
++    }
++  };
++
++  const setState = (state, detail = '') => {
++    if (snapshot.state === state && snapshot.detail === detail) return;
++    emit({ state, detail, phase: state });
++  };
++
++  const send = (payload) => {
++    if (!ws || ws.readyState !== 1) return false;
++    try {
++      ws.send(JSON.stringify({ v: PROTOCOL_VERSION, ...payload }));
++      return true;
++    } catch {
++      return false;
++    }
++  };
++
++  const deviceInfo = () => {
++    const ua = navigator.userAgent;
++    const name = /iPhone/i.test(ua) ? 'iPhone' : /iPad/i.test(ua) ? 'iPad' : /Android/i.test(ua) ? 'Android' : 'Teléfono';
++    return { name, platform: navigator.platform || '', app: 'atelier-phone/1.0' };
++  };
++
++  /* ---------------------------------------------------------------- */
++  /* WebRTC                                                            */
++  /* ---------------------------------------------------------------- */
++
++  const stopStats = () => {
++    if (statsTimer) clearInterval(statsTimer);
++    statsTimer = null;
++  };
++
++  const startStats = () => {
++    stopStats();
++    const tick = async () => {
++      if (!pc || pc.connectionState === 'closed') return;
++      try {
++        const report = await pc.getStats();
++        const result = statsFromReport(report, lastSample, now(), batteryPercent);
++        if (!result) return;
++        lastSample = result.next;
++        if (result.stats) {
++          send({ type: 'stats', data: result.stats });
++          emit({ phoneStats: result.stats });
++        }
++      } catch {
++        /* conexión cerrada mientras se leía */
++      }
++    };
++    void tick();
++    statsTimer = setInterval(tick, 2000);
++  };
++
++  const closePeer = () => {
++    stopStats();
++    const old = pc;
++    pc = null;
++    lastSample = null;
++    if (!old) return;
++    old.onicecandidate = null;
++    old.ontrack = null;
++    old.onconnectionstatechange = null;
++    old.oniceconnectionstatechange = null;
++    try {
++      old.close();
++    } catch {
++      /* ya cerrada */
++    }
++  };
++
++  /** Sincroniza las pistas del stream actual con los emisores del PC. */
++  const syncTracks = async () => {
++    if (!pc || !localStream) return;
++    for (const track of localStream.getTracks()) {
++      const sender = pc.getSenders().find((item) => item.track && item.track.kind === track.kind);
++      if (sender) {
++        if (sender.track !== track) await sender.replaceTrack(track);
++      } else {
++        pc.addTrack(track, localStream);
++      }
++    }
++  };
++
++  /**
++   * Pide una renegociación a la PC. Se usa al cambiar de cámara/micrófono, al
++   * recuperar permisos o al volver de una suspensión del navegador.
++   */
++  const requestRestart = (reason) => {
++    if (!pcId) {
++      pendingRestart = true;
++      return false;
++    }
++    const sentOk = send({ type: 'signal', kind: 'restart', pcId, reason: String(reason || '').slice(0, 120) });
++    if (sentOk) setState('conectando', 'renegociando con Atelier');
++    return sentOk;
++  };
++
++  const answerOffer = async (offer) => {
++    // Cada oferta trae un pcId nuevo: la PC rehace la conexión a propósito.
++    if (pc && pcId && pcId !== offer.pcId) closePeer();
++    pcId = offer.pcId;
++    if (!pc) {
++      const config = { iceServers: Array.isArray(iceServers) ? iceServers : [], bundlePolicy: 'max-bundle' };
++      pc = new RTCPeerConnection(config);
++      pc.onicecandidate = (event) => {
++        if (event.candidate) send({ type: 'signal', kind: 'candidate', pcId, candidate: event.candidate.toJSON() });
++      };
++      pc.onconnectionstatechange = () => {
++        const state = pc?.connectionState;
++        if (state === 'connected') {
++          retry = 0;
++          emit({ connectedAt: now() });
++          setState('conectado', describeConnection());
++          startStats();
++        } else if (state === 'connecting') {
++          setState('conectando', 'negociando con Atelier');
++        } else if (state === 'disconnected') {
++          setState('reconectando', 'se perdió el enlace de medios');
++        } else if (state === 'failed') {
++          setState('reconectando', 'el enlace falló; se reintenta');
++          requestRestart('ice falló');
++        }
++      };
++      pc.oniceconnectionstatechange = () => {
++        if (pc?.iceConnectionState === 'failed') requestRestart('ice falló');
++      };
++    }
++    try {
++      await syncTracks();
++      await pc.setRemoteDescription({ type: 'offer', sdp: offer.sdp });
++      const answer = await pc.createAnswer();
++      await pc.setLocalDescription(answer);
++      send({ type: 'signal', kind: 'answer', pcId, sdp: answer.sdp });
++      setState('conectando', 'respuesta enviada');
++    } catch (err) {
++      log('error', `No se pudo responder la oferta: ${String(err?.message || err)}`);
++      setState('reconectando', 'falló la negociación; se reintenta');
++      requestRestart('answer falló');
++    }
++  };
++
++  const describeConnection = () => {
++    if (!pc) return '';
++    const settings = pc.getSenders().find((s) => s.track?.kind === 'video')?.track?.getSettings?.() || {};
++    const parts = [];
++    if (settings.width && settings.height) parts.push(`${settings.width}×${settings.height}`);
++    if (settings.frameRate) parts.push(`${Math.round(settings.frameRate)} fps`);
++    const route = typeof pc.getStats === 'function' ? 'p2p' : '';
++    if (route) parts.push(route);
++    return parts.join(' · ');
++  };
++
++  /* ---------------------------------------------------------------- */
++  /* WebSocket                                                         */
++  /* ---------------------------------------------------------------- */
++
++  const scheduleReconnect = () => {
++    if (closedByUser) return;
++    clearTimeout(retryTimer);
++    retry += 1;
++    const delay = Math.min(15000, 1500 * 2 ** Math.max(0, retry - 1));
++    setState('reconectando', `señalización caída; reintento en ${Math.round(delay / 1000)} s`);
++    retryTimer = setTimeout(() => {
++      const session = snapshot.session;
++      if (!session) return;
++      connect({ type: 'hello', resume: `${session.sessionId}.${session.token}`, device: deviceInfo() });
++    }, delay);
++  };
++
++  const handleMessage = async (message) => {
++    if (!message || message.v !== PROTOCOL_VERSION) return;
++    switch (message.type) {
++      case 'welcome': {
++        retry = 0;
++        const session = { sessionId: message.sessionId, token: message.token, linkId: message.linkId };
++        writeStoredSession(session);
++        iceServers = Array.isArray(message.iceServers) ? message.iceServers : [];
++        emit({
++          session,
++          label: message.label || '',
++          secure: !!message.secure,
++          iceServers,
++          phase: 'esperando',
++        });
++        setState('esperando', 'vinculado; esperando la oferta de Atelier');
++        if (pendingRestart) {
++          pendingRestart = false;
++          requestRestart('reconexión del teléfono');
++        }
++        break;
++      }
++      case 'offer':
++        await answerOffer(message);
++        break;
++      case 'candidate':
++        if (pc && message.pcId === pcId && message.candidate) {
++          try {
++            await pc.addIceCandidate(message.candidate);
++          } catch {
++            /* candidato tardío de una negociación anterior */
++          }
++        }
++        break;
++      case 'pgm':
++        emit({ onAir: message.onAir === true, scene: message.onAir === true ? message.scene || '' : '' });
++        break;
++      case 'restart':
++        // La PC pide renegociar: se responde con signal/restart para que oferte.
++        requestRestart(message.reason || 'pedido de Atelier');
++        break;
++      case 'close':
++        closePeer();
++        writeStoredSession(null);
++        emit({ session: null, onAir: false, scene: '', lastError: { code: 'closed', message: message.reason || 'ATELIER cerró la sesión' } });
++        setState('desconectado', message.reason || 'ATELIER cerró la sesión');
++        closedByUser = true;
++        try {
++          ws?.close(1000, 'close');
++        } catch {
++          /* ya cerrado */
++        }
++        break;
++      case 'error': {
++        const terminal = TERMINAL_ERRORS.has(message.code);
++        emit({ lastError: { code: message.code, message: message.message || 'Error de Atelier' } });
++        log('warn', `Atelier: ${message.message || message.code}`);
++        if (terminal) {
++          writeStoredSession(null);
++          closePeer();
++          emit({ session: null, onAir: false });
++          setState('desconectado', message.message || message.code);
++          closedByUser = true;
++          try {
++            ws?.close(1000, message.code);
++          } catch {
++            /* ya cerrado */
++          }
++        }
++        break;
++      }
++      case 'pong':
++        break;
++      default:
++        break;
++    }
++  };
++
++  const connect = (hello) => {
++    clearTimeout(retryTimer);
++    helloSent = false;
++    setState('vinculando', 'conectando con Atelier');
++    let socket;
++    try {
++      socket = new WebSocket(snapshot.wsUrl);
++    } catch {
++      scheduleReconnect();
++      return;
++    }
++    ws = socket;
++    socket.onopen = () => {
++      retry = 0;
++      helloSent = true;
++      socket.send(JSON.stringify({ v: PROTOCOL_VERSION, ...hello }));
++    };
++    socket.onmessage = (event) => {
++      if (typeof event.data !== 'string' || event.data.length > MAX_MESSAGE_BYTES) return;
++      let parsed;
++      try {
++        parsed = JSON.parse(event.data);
++      } catch {
++        return;
++      }
++      void handleMessage(parsed);
++    };
++    socket.onclose = (event) => {
++      if (closedByUser) return;
++      ws = null;
++      if (!helloSent) {
++        // El handshake no llegó: el código venció o el servicio rechazó.
++        setState('desconectado', event.reason || 'no se pudo vincular');
++        return;
++      }
++      scheduleReconnect();
++    };
++    socket.onerror = () => {
++      /* onclose decide el reintento */
++    };
++  };
++
++  /* ---------------------------------------------------------------- */
++  /* API pública                                                       */
++  /* ---------------------------------------------------------------- */
++
++  return {
++    /** Suscripción a los cambios de estado. Devuelve la función para quitarse. */
++    subscribe(listener) {
++      listeners.add(listener);
++      listener(snapshot);
++      return () => listeners.delete(listener);
++    },
++
++    snapshot: () => snapshot,
++
++    /** Hay una sesión guardada que puede reanudarse. */
++    hasStoredSession: () => !!readStoredSession(),
++
++    /** Aplica el token del QR (o abre la pantalla de código a mano). */
++    usePairing(pairing) {
++      if (!pairing || !pairing.ws || !pairing.code) return false;
++      closedByUser = false;
++      writeStoredSession(null);
++      emit({ wsUrl: pairing.ws, label: pairing.label || '', lastError: null });
++      return true;
++    },
++
++    /** Se vincula con un código escrito a mano y la URL del servicio. */
++    pairWithCode(code, wsUrl) {
++      const clean = String(code || '')
++        .toUpperCase()
++        .replace(/[^A-Z0-9]/g, '');
++      if (clean.length !== 8) return false;
++      if (!/^wss?:\/\//i.test(String(wsUrl || ''))) return false;
++      closedByUser = false;
++      writeStoredSession(null);
++      emit({ wsUrl: String(wsUrl), lastError: null });
++      connect({ type: 'hello', code: clean, device: deviceInfo() });
++      return true;
++    },
++
++    /** Reanuda la sesión de `sessionStorage` (recarga de la pestaña). */
++    resume() {
++      const session = readStoredSession();
++      if (!session) return false;
++      closedByUser = false;
++      emit({ session, wsUrl: snapshot.wsUrl || session.wsUrl || '', lastError: null });
++      if (!snapshot.wsUrl) return false;
++      connect({ type: 'hello', resume: `${session.sessionId}.${session.token}`, device: deviceInfo() });
++      return true;
++    },
++
++    /** Vincula con el token del QR. */
++    connectWith(pairing) {
++      if (!this.usePairing(pairing)) return false;
++      connect({ type: 'hello', code: pairing.code, device: deviceInfo() });
++      return true;
++    },
++
++    /**
++     * Publica el stream local. Llamarlo cada vez que cambie la cámara o el
++     * micrófono: reemplaza pistas sin renegociar si el PC ya respondió, y pide
++     * una renegociación si hace falta (alta, baja o cambio de dispositivo).
++     */
++    async setStream(stream) {
++      const hadStream = !!localStream;
++      localStream = stream || null;
++      if (!pc) {
++        if (stream && snapshot.session) setState('esperando', 'cámara lista; esperando oferta');
++        return;
++      }
++      const before = pc.getSenders().filter((sender) => sender.track).length;
++      await syncTracks();
++      const after = pc.getSenders().filter((sender) => sender.track).length;
++      if (!hadStream && stream) {
++        // Primera cámara después de vincular: la PC ofertó sin pistas.
++        requestRestart('cámara activada');
++      } else if (after !== before) {
++        requestRestart('cambio de dispositivo');
++      } else if (stream) {
++        // Mismo número de pistas: replaceTrack ya cambió la fuente.
++        setState(snapshot.state === 'conectado' ? 'conectado' : snapshot.state, describeConnection());
++      }
++    },
++
++    /** Pide renegociar (cambio de cámara, permisos, red recuperada). */
++    requestRestart,
++
++    /** Estado del enlace de medios para la interfaz. */
++    connectionState: () => (pc ? pc.connectionState : 'closed'),
++
++    /** El usuario corta desde el teléfono. */
++    disconnect(reason = 'el operador del teléfono cortó') {
++      closedByUser = true;
++      clearTimeout(retryTimer);
++      send({ type: 'bye', reason });
++      closePeer();
++      writeStoredSession(null);
++      try {
++        ws?.close(1000, 'bye');
++      } catch {
++        /* ya cerrado */
++      }
++      ws = null;
++      pcId = '';
++      helloSent = false;
++      emit({ session: null, onAir: false, scene: '', phoneStats: null, metrics: null });
++      setState('desconectado', reason);
++    },
++
++    /** Mientras la pestaña está oculta o el teléfono se suspende. */
++    suspend() {
++      if (!pc) return;
++      setState('reconectando', 'la pestaña pasó a segundo plano');
++    },
++
++    /** Al volver la pestaña: se consulta el estado real y se renegocia si hace falta. */
++    async resumeFromSuspend() {
++      if (!pc) return;
++      if (pc.connectionState === 'connected') {
++        setState('conectado', describeConnection());
++        return;
++      }
++      requestRestart('el teléfono volvió a primer plano');
++    },
++
++    /** El navegador recuperó la red. */
++    onNetworkBack() {
++      if (!ws || ws.readyState > 1) scheduleReconnect();
++      if (pc && pc.connectionState !== 'connected') requestRestart('red recuperada');
++    },
++
++    /** Batería (si el navegador la expone) para las métricas del teléfono. */
++    setBattery(percent) {
++      batteryPercent = typeof percent === 'number' ? percent : null;
++    },
++
++    labels: STATE_LABEL,
++  };
++}
+diff --git a/src/main.jsx b/src/main.jsx
+index 5dd6a16..b64cabd 100644
+--- a/src/main.jsx
++++ b/src/main.jsx
+@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect } from 'react';
+ import { createRoot } from 'react-dom/client';
+ import { Aperture, ArrowLeftRight, ArrowUpRight, Asterisk, Camera, Check, ChevronDown, CircleHelp, Expand, Eye, FlipHorizontal, Grid2X2, Info, Link2, LockKeyhole, Mic, MicOff, Monitor, MoreHorizontal, Radio, Settings2, Signal, Smartphone, Sparkles, Video, VideoOff, Wifi, X, Zap, ZoomIn, RotateCcw } from 'lucide-react';
+ import './style.css';
++import { createAtelierLink, parsePairingHash } from './atelier.js';
+ 
+ function App(){
+  const [cameraOn,setCameraOn]=useState(false), [micOn,setMicOn]=useState(false), [facing,setFacing]=useState('environment'), [grid,setGrid]=useState(false), [orientation,setOrientation]=useState('horizontal'), [modal,setModal]=useState(''), [zoom,setZoom]=useState(1), [error,setError]=useState(''), [quality,setQuality]=useState('1080p'), [address,setAddress]=useState('');
+@@ -13,13 +14,26 @@ function App(){
+  const stopFront=()=>{frontRequest.current++;frontStream.current?.getTracks().forEach(t=>t.stop());frontStream.current=null;setFrontOn(false);setFrontBusy(false)};
+  const toggleFront=async()=>{if(frontOn||frontBusy){stopFront();return}if(!stream.current){setError('Activa primero la cámara principal.');return}if(facing==='user'){setError('La cámara frontal ya está en la vista principal. Cambia a la cámara trasera para usar el recuadro.');return}if(isIOS){setError('En iPhone y iPad no podemos garantizar dos cámaras simultáneas desde esta web. Usa el botón de cambiar cámara para alternar sin perder la vista.');return}const current=stream.current,request=++frontRequest.current;setFrontBusy(true);try{const next=await navigator.mediaDevices.getUserMedia({video:{facingMode:{exact:'user'},width:{ideal:640},height:{ideal:480}},audio:false});if(request!==frontRequest.current||stream.current!==current){next.getTracks().forEach(t=>t.stop());return}frontStream.current=next;next.getVideoTracks()[0]?.addEventListener('ended',()=>{if(frontStream.current===next){stopFront();setError('La cámara frontal dejó de estar disponible.')}});setFrontOn(true)}catch{if(request===frontRequest.current)setError('No se pudo activar la cámara frontal junto a la principal. Tu dispositivo o navegador podría no admitir ambas cámaras a la vez.')}finally{if(request===frontRequest.current)setFrontBusy(false)}};
+  useEffect(()=>{if(frontOn&&frontVideo.current)frontVideo.current.srcObject=frontStream.current},[frontOn]);
++ // Cada vez que cambia la cámara o el micrófono, el enlace reemplaza las pistas
++ // y pide renegociación solo si hace falta (alta, baja o cambio de dispositivo).
++ useEffect(()=>{atelier.current?.setStream(stream.current)},[cameraOn,audioRevision,micOn]);
+  const [audioRevision,setAudioRevision]=useState(0);
+  const [audioDevices,setAudioDevices]=useState([]), [audioId,setAudioId]=useState(''), [audioBusy,setAudioBusy]=useState(false);
+  const [level,setLevel]=useState(0), [meterStatus,setMeterStatus]=useState('inactivo'), [wakeEnabled,setWakeEnabled]=useState(false), [wakeStatus,setWakeStatus]=useState('inactivo'), [cameraCaps,setCameraCaps]=useState({});
+  const [cameraInfo,setCameraInfo]=useState(null), [zoomCaps,setZoomCaps]=useState(null), [torchAvailable,setTorchAvailable]=useState(false), [torchOn,setTorchOn]=useState(false);
+  const [network,setNetwork]=useState(()=>({online:navigator.onLine,type:navigator.connection?.effectiveType}));
++ const [link,setLink]=useState(null);
++ useEffect(()=>{navigator.getBattery?.().then(battery=>{const push=()=>atelier.current?.setBattery(Math.round(battery.level*100));push();battery.addEventListener('levelchange',push)}).catch(()=>{})},[]);
++ const [pairing,setPairing]=useState(null);
++ const [manualCode,setManualCode]=useState('');
++ const [manualWs,setManualWs]=useState('');
++ const [pairingError,setPairingError]=useState('');
++ const atelier=useRef(null);
++ if(!atelier.current) atelier.current=createAtelierLink({log:(kind,text)=>console.log('[atelier]',kind,text)});
++ useEffect(()=>atelier.current.subscribe(setLink),[]);
++ useEffect(()=>{const found=parsePairingHash(location.href);if(found){setPairing(found);atelier.current?.usePairing(found)}else if(atelier.current?.hasStoredSession()){atelier.current?.resume()}},[]);
+ 
+- useEffect(()=>{const update=()=>setNetwork({online:navigator.onLine,type:navigator.connection?.effectiveType});window.addEventListener('online',update);window.addEventListener('offline',update);navigator.connection?.addEventListener('change',update);return()=>{window.removeEventListener('online',update);window.removeEventListener('offline',update);navigator.connection?.removeEventListener('change',update)}},[]);
++ useEffect(()=>{const update=()=>{setNetwork({online:navigator.onLine,type:navigator.connection?.effectiveType});if(navigator.onLine)atelier.current?.onNetworkBack()};const visibility=()=>{if(document.visibilityState==='visible')atelier.current?.resumeFromSuspend();else atelier.current?.suspend()};window.addEventListener('online',update);window.addEventListener('offline',update);navigator.connection?.addEventListener('change',update);document.addEventListener('visibilitychange',visibility);return()=>{window.removeEventListener('online',update);window.removeEventListener('offline',update);navigator.connection?.removeEventListener('change',update);document.removeEventListener('visibilitychange',visibility)}},[]);
+ 
+  useEffect(()=>{const track=stream.current?.getAudioTracks()[0];if(!cameraOn||!micOn||!track){setLevel(0);setMeterStatus(!cameraOn?'inactivo':!track?'sin micrófono':'silenciado');return}let context, frame, active=true;try{const AudioContext=window.AudioContext||window.webkitAudioContext;if(!AudioContext)throw new Error();context=new AudioContext();const analyser=context.createAnalyser();analyser.fftSize=1024;const source=context.createMediaStreamSource(new MediaStream([track]));source.connect(analyser);const samples=new Uint8Array(analyser.fftSize);const draw=()=>{if(!active)return;analyser.getByteTimeDomainData(samples);let sum=0;for(const sample of samples){const v=(sample-128)/128;sum+=v*v}const rms=Math.sqrt(sum/samples.length);const db=20*Math.log10(Math.max(rms,0.00001));setLevel(Math.max(0,Math.min(100,(db+60)/60*100)));frame=requestAnimationFrame(draw)};context.resume().then(()=>{if(active&&context.state==='running'){setMeterStatus('activo');draw()}else if(active)setMeterStatus('no disponible')}).catch(()=>active&&setMeterStatus('no disponible'))}catch{setMeterStatus('no disponible')}return()=>{active=false;cancelAnimationFrame(frame);context?.close().catch(()=>{})}},[cameraOn,micOn,audioId,audioRevision]);
+  useEffect(()=>{if(!wakeEnabled||!cameraOn){setWakeStatus('inactivo');return}let lock,active=true;const request=async()=>{if(!navigator.wakeLock){setWakeStatus('no compatible');return}if(document.visibilityState!=='visible')return;try{const acquired=await navigator.wakeLock.request('screen');if(!active){acquired.release();return}lock=acquired;setWakeStatus('activo');acquired.addEventListener('release',()=>{if(active)setWakeStatus('pausado')})}catch{if(active)setWakeStatus('no disponible')}};const visible=()=>{if(document.visibilityState==='visible'&&(!lock||lock.released))request()};request();document.addEventListener('visibilitychange',visible);return()=>{active=false;document.removeEventListener('visibilitychange',visible);lock?.release().catch(()=>{})}},[wakeEnabled,cameraOn]);
+@@ -33,13 +47,13 @@ function App(){
+  useEffect(()=>{if(!expanded)return; const previous=document.body.style.overflow;document.body.style.overflow='hidden'; const onKey=e=>{if(e.key==='Escape')setExpanded(false)}; const onChange=()=>{if(!document.fullscreenElement)setExpanded(false)}; window.addEventListener('keydown',onKey);document.addEventListener('fullscreenchange',onChange);return()=>{document.body.style.overflow=previous;window.removeEventListener('keydown',onKey);document.removeEventListener('fullscreenchange',onChange)}},[expanded]);
+  const refreshAudioDevices=async()=>{try{const devices=await navigator.mediaDevices.enumerateDevices();setAudioDevices(devices.filter(d=>d.kind==='audioinput'))}catch{setAudioDevices([])}};
+  useEffect(()=>{const media=navigator.mediaDevices;if(!media)return;const onChange=()=>refreshAudioDevices();media.addEventListener?.('devicechange',onChange);return()=>media.removeEventListener?.('devicechange',onChange)},[]);
+- const selectMicrophone=async(id)=>{if(!stream.current||audioBusy)return;setAudioBusy(true);const activeStream=stream.current;let next;try{next=await navigator.mediaDevices.getUserMedia({audio:id?{deviceId:{exact:id}}:true,video:false});const track=next.getAudioTracks()[0];if(!track)throw new Error('Sin micrófono');if(stream.current!==activeStream){next.getTracks().forEach(t=>t.stop());return}const old=stream.current.getAudioTracks();track.enabled=micOn;stream.current.addTrack(track);old.forEach(t=>{stream.current.removeTrack(t);t.stop()});setAudioId(track.getSettings().deviceId || id);setAudioRevision(v=>v+1);await refreshAudioDevices()}catch{next?.getTracks().forEach(t=>t.stop());setError('No se pudo activar ese micrófono. Comprueba que esté conectado y que el navegador tenga permiso.')}finally{setAudioBusy(false)}};
+- const stop=()=>{stopFront();zoomGeneration.current++;zoomTarget.current=null;stream.current?.getTracks().forEach(t=>t.stop());stream.current=null;setCameraOn(false);setMicOn(false);setCameraInfo(null);setCameraCaps({});setZoomCaps(null);setTorchAvailable(false);setTorchOn(false);setAudioDevices([]);setAudioId('')};
++ const selectMicrophone=async(id)=>{if(!stream.current||audioBusy)return;setAudioBusy(true);const activeStream=stream.current;let next;try{next=await navigator.mediaDevices.getUserMedia({audio:id?{deviceId:{exact:id}}:true,video:false});const track=next.getAudioTracks()[0];if(!track)throw new Error('Sin micrófono');if(stream.current!==activeStream){next.getTracks().forEach(t=>t.stop());return}const old=stream.current.getAudioTracks();track.enabled=micOn;stream.current.addTrack(track);old.forEach(t=>{stream.current.removeTrack(t);t.stop()});setAudioId(track.getSettings().deviceId || id);setAudioRevision(v=>v+1);await refreshAudioDevices();atelier.current?.requestRestart('cambio de micrófono')}catch{next?.getTracks().forEach(t=>t.stop());setError('No se pudo activar ese micrófono. Comprueba que esté conectado y que el navegador tenga permiso.')}finally{setAudioBusy(false)}};
++ const stop=()=>{stopFront();zoomGeneration.current++;zoomTarget.current=null;stream.current?.getTracks().forEach(t=>t.stop());stream.current=null;setCameraOn(false);setMicOn(false);setCameraInfo(null);setCameraCaps({});setZoomCaps(null);setTorchAvailable(false);setTorchOn(false);setAudioDevices([]);setAudioId('');atelier.current?.setStream(null)};
+  const start=async(face=facing)=>{stopFront();zoomGeneration.current++;zoomTarget.current=null;if(!navigator.mediaDevices?.getUserMedia){setError('La cámara requiere una conexión HTTPS y un navegador compatible. Abre el sitio en Safari y revisa sus permisos.');return}try {setError(''); const next=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:face},width:{ideal:quality==='720p'?1280:1920},height:{ideal:quality==='720p'?720:1080}},audio:true}).catch(()=>navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:face}},audio:false})); stream.current?.getTracks().forEach(t=>t.stop());stream.current=next;if(video.current)video.current.srcObject=next;const track=next.getVideoTracks()[0];const settings=track.getSettings();const caps=track.getCapabilities?.() || {};setCameraInfo(settings);setCameraCaps(caps);track.addEventListener('ended',()=>{if(stream.current?.getVideoTracks()[0]===track){stop();setError('La cámara se desconectó. Vuelve a activarla.')}});setZoomCaps(caps.zoom || null);setZoom(settings.zoom || caps.zoom?.min || 1);setTorchAvailable(!!caps.torch);setTorchOn(false);setCameraOn(true);setFacing(settings.facingMode || face);setMicOn(next.getAudioTracks().length>0);setAudioId(next.getAudioTracks()[0]?.getSettings().deviceId || '');setAudioRevision(v=>v+1);refreshAudioDevices(); } catch(e){setError('No pudimos acceder a la cámara. Revisa los permisos de tu navegador e inténtalo de nuevo.');}};
+  useEffect(()=>{if(!cameraOn||!video.current||!stream.current)return;const element=video.current;element.srcObject=stream.current;element.play().catch(()=>setError('Safari no pudo iniciar la vista de cámara. Comprueba los permisos y vuelve a activarla.'))},[cameraOn,facing]);
+  useEffect(()=>()=>{frontRequest.current++;zoomGeneration.current++;frontStream.current?.getTracks().forEach(t=>t.stop());stream.current?.getTracks().forEach(t=>t.stop())},[]);
+  const toggleMic=()=>{if(!stream.current){setError('Activa la cámara para acceder al micrófono.');return} const tracks=stream.current.getAudioTracks(); if(!tracks.length){setError('No hay un micrófono disponible. Revisa los permisos del navegador.');return} tracks.forEach(t=>t.enabled=!micOn);setMicOn(!micOn)};
+- const switchCamera=()=>{let next=facing==='environment'?'user':'environment';if(cameraOn){stop();start(next)}else setFacing(next)};
++ const switchCamera=()=>{let next=facing==='environment'?'user':'environment';if(cameraOn){stop();start(next).then(()=>atelier.current?.requestRestart('cambio de cámara'))}else setFacing(next)};
+  const zoomTo=value=>{const track=stream.current?.getVideoTracks()[0];if(!track||!zoomCaps)return;setZoom(value);zoomTarget.current=value;if(zoomRunning.current)return;zoomRunning.current=true;const generation=zoomGeneration.current;const step=zoomCaps.step||0.1;const animate=async()=>{try{let current=track.getSettings().zoom ?? zoomCaps.min;while(generation===zoomGeneration.current && track.readyState==='live' && zoomTarget.current!==null){const target=zoomTarget.current;const delta=target-current;if(Math.abs(delta)<step/2)break;const increment=Math.max(step,Math.floor((zoomCaps.max-zoomCaps.min)/25/step)*step);let next=current+Math.sign(delta)*Math.min(Math.abs(delta),increment);next=Math.min(zoomCaps.max,Math.max(zoomCaps.min,zoomCaps.min+Math.round((next-zoomCaps.min)/step)*step));if(Math.abs(next-current)<step/2)break;await track.applyConstraints({advanced:[{zoom:next}]});const actual=track.getSettings().zoom ?? next;if(Math.abs(actual-current)<step/2)throw new Error('zoom no disponible');current=actual;await new Promise(resolve=>setTimeout(resolve,50))}}catch{if(generation===zoomGeneration.current)setError('No se pudo cambiar el zoom en este dispositivo.')}finally{zoomRunning.current=false;if(generation!==zoomGeneration.current && zoomTarget.current!==null)zoomTo(zoomTarget.current)}};animate()};
+  const toggleTorch=async()=>{const track=stream.current?.getVideoTracks()[0];if(!track||!torchAvailable)return;try{await track.applyConstraints({advanced:[{torch:!torchOn}]});setTorchOn(!torchOn)}catch{setError('No se pudo cambiar la linterna en este dispositivo.')}};
+  return <div className="app">
+@@ -59,13 +73,15 @@ function App(){
+    </div>
+    <div className="camera-bottom"><div className="camera-note"><span className="note-icon"><Sparkles size={16}/></span><div><strong>Encuentra tu mejor toma</strong><p>La vista previa no se está transmitiendo.</p></div></div><div className="orientation"><span>ORIENTACIÓN</span><div><button className={orientation==='horizontal'?'chosen':''} onClick={()=>setOrientation('horizontal')} title="Horizontal"><Smartphone size={16} className="horizontal-icon"/></button><button className={orientation==='vertical'?'chosen':''} onClick={()=>setOrientation('vertical')} title="Vertical"><Smartphone size={16}/></button></div></div></div>
+   </section>
+-  <aside className="side"><div className="side-heading"><span className="section-number">02</span><span className="section-title">TU TRANSMISIÓN</span><MoreHorizontal size={19}/></div><div className="connection-icon"><Radio size={25}/></div><div className="side-intro"><div className="offline"><span/> SIN CONEXIÓN</div><h2>Conecta con Atelier</h2><p>Tu teléfono es la cámara. Atelier es tu estudio. Conéctalos y empieza a crear.</p></div><button className="connect" onClick={()=>setModal('connect')}><Link2 size={18}/> Conectar a Atelier <span><ArrowUpRight size={15} aria-hidden="true"/></span></button><div className="separator"><span>CONFIGURACIÓN RÁPIDA</span></div>
++  <aside className="side"><div className="side-heading"><span className="section-number">02</span><span className="section-title">TU TRANSMISIÓN</span><MoreHorizontal size={19}/></div><div className="connection-icon"><Radio size={25}/></div><div className="side-intro"><div className={'atelier-state '+(link?.state||'desconectado')+(link?.onAir?' on-air':'')}><span/> {link?.onAir?'EN EL AIRE':(link?.state||'desconectado').toUpperCase()}</div><h2>{link?.session?'Conectado a Atelier':'Conecta con Atelier'}</h2><p>{link?.session?(link.detail||`Vinculado${link.label?' con '+link.label:''}. Esperando la señal del estudio.`):'Tu teléfono es la cámara. Atelier es tu estudio. Conéctalos y empieza a crear.'}</p></div>{link?.session?<div className="atelier-live"><div className="atelier-live-row"><span>ESTADO</span><strong>{link.state}</strong></div><div className="atelier-live-row"><span>SEÑAL</span><strong>{link.phoneStats?`${link.phoneStats.width||'—'}×${link.phoneStats.height||'—'}`:'—'}</strong></div><div className="atelier-live-row"><span>SUBIDA</span><strong>{link.phoneStats?.bitrateKbps!=null?`${Math.round(link.phoneStats.bitrateKbps)} kbps`:'—'}</strong></div><div className="atelier-live-row"><span>FPS</span><strong>{link.phoneStats?.fps!=null?`${link.phoneStats.fps}`:'—'}</strong></div><div className="atelier-live-row"><span>RTT</span><strong>{link.phoneStats?.rttMs!=null?`${Math.round(link.phoneStats.rttMs)} ms`:'—'}</strong></div><div className="atelier-live-row"><span>TALLY</span><strong>{link.onAir?'EN EL AIRE':(link.scene||'fuera de programa')}</strong></div><button className="connect disconnect" onClick={()=>atelier.current?.disconnect('el operador del teléfono cortó')}><X size={18}/> Desconectar de Atelier</button></div>:<button className="connect" onClick={()=>setModal('connect')}><Link2 size={18}/> Conectar a Atelier <span><ArrowUpRight size={15} aria-hidden="true"/></span></button>}<div className="separator"><span>CONFIGURACIÓN RÁPIDA</span></div>
+   <div className="setting"><div className="setting-icon"><Video size={18}/></div><div className="setting-text"><strong>Cámara</strong><small>{facing==='environment'?'Trasera':'Frontal'} · {quality}</small></div><button className={'toggle '+(cameraOn?'on':'')} onClick={()=>cameraOn?stop():start()} aria-label="Activar o desactivar cámara"><i/></button></div>
+   <div className="setting"><div className="setting-icon"><Mic size={18}/></div><div className="setting-text"><strong>Micrófono</strong><small>{!cameraOn?'Activa la cámara primero':micOn?'Audio del dispositivo':'Silenciado o no disponible'}</small></div><button className={'toggle '+(micOn?'on':'')} onClick={toggleMic} aria-label="Activar o desactivar micrófono"><i/></button></div><div className="audio-source"><label htmlFor="audio-input">ENTRADA DE AUDIO</label><select id="audio-input" value={audioDevices.some(d=>d.deviceId===audioId)?audioId:''} onChange={e=>selectMicrophone(e.target.value)} disabled={!cameraOn||audioBusy||!audioDevices.length}><option value="">{cameraOn?'Predeterminado del sistema':'Activa la cámara primero'}</option>{audioDevices.filter(d=>d.deviceId).map((device,i)=><option key={device.deviceId} value={device.deviceId}>{device.label || `Micrófono ${i+1}`}</option>)}</select><small>Conecta tu micrófono Bluetooth al teléfono. Su disponibilidad depende del navegador y del sistema.</small></div>
+   <div className="audio-meter"><div><span>NIVEL DE AUDIO</span><span>{meterStatus.toUpperCase()}</span></div><div className="meter-track" role="meter" aria-label="Nivel de micrófono" aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.round(level)}><span style={{width:`${level}%`}}/></div><small>Medición local del micrófono, no de la señal transmitida.</small></div><div className="setting wake-setting"><div className="setting-icon"><Monitor size={18}/></div><div className="setting-text"><strong>Mantener pantalla activa</strong><small>{wakeEnabled?wakeStatus:'Desactivado'} · mientras la cámara esté activa</small></div><button className={'toggle '+(wakeEnabled?'on':'')} onClick={()=>setWakeEnabled(!wakeEnabled)} aria-label="Mantener pantalla activa" aria-pressed={wakeEnabled}><i/></button></div><button className="quality" onClick={()=>setModal('settings')}><span><Settings2 size={16}/> Ajustes de cámara</span><span><ArrowUpRight size={15} aria-hidden="true"/></span></button><div className="side-foot"><LockKeyhole size={14}/><span>Tu señal, bajo tu control.</span></div></aside></div>
+   <footer><div><span className="footer-mark"><img src="/atelier-mark.svg" alt=""/></span> HECHO PARA CONTAR HISTORIAS <span className="footer-star"><Asterisk size={14} aria-hidden="true"/></span></div><div>ATELIER PHONE <span>·</span> VERSIÓN 01</div></footer></main>
+   {error&&!expanded&&<div className="toast"><Info size={17}/>{error}<button onClick={()=>setError('')}><X size={16}/></button></div>}
+-  {modal&&<div className="modal-backdrop" onClick={()=>setModal('')}><div className="modal" onClick={e=>e.stopPropagation()}><button className="close" onClick={()=>setModal('')}><X size={19}/></button>{modal==='connect'?<><div className="modal-icon"><Link2 size={22}/></div><div className="eyebrow">ATELIER + PHONE</div><h2>Conecta tu estudio</h2><p>La conexión directa con Atelier aún no está disponible. Estamos preparando la integración para que puedas enviar tu cámara al estudio.</p><label>Dirección de Atelier <span>PRÓXIMAMENTE</span></label><input value={address} onChange={e=>setAddress(e.target.value)} placeholder="Ej. 192.168.1.10" disabled/><button className="modal-button" onClick={()=>setModal('')}>Entendido</button><div className="modal-tip"><Wifi size={16}/> Para la futura conexión, ambos dispositivos deberán estar en la misma red.</div></>:modal==='settings'?<><div className="modal-icon"><Settings2 size={22}/></div><div className="eyebrow">CONFIGURACIÓN</div><h2>Ajustes de cámara</h2><p>Personaliza tu vista antes de comenzar.</p><label>CALIDAD PREFERIDA</label><div className="options">{['720p','1080p'].map(q=><button className={quality===q?'selected':''} onClick={()=>setQuality(q)} key={q}>{q} {quality===q&&<Check size={15}/>}</button>)}</div><p className="fine">La calidad real depende de tu cámara y navegador. Reinicia la cámara para aplicar cambios.</p>{cameraOn&&[['exposureCompensation','Exposición','exposureMode'],['focusDistance','Enfoque','focusMode'],['colorTemperature','Balance de blancos','whiteBalanceMode']].map(([key,label,mode])=>{const range=cameraCaps[key];const modes=cameraCaps[mode];const supportsManual=key==='exposureCompensation'||!modes||modes.includes('manual');if(!range||!supportsManual)return null;return <div className="manual-control" key={key}><label htmlFor={key}>{label.toUpperCase()} <span>{cameraInfo?.[key] ?? '—'}</span></label><input id={key} type="range" min={range.min} max={range.max} step={range.step||1} value={cameraInfo?.[key] ?? range.min} onChange={e=>applyCameraControl(key,e.target.value,key==='exposureCompensation'?null:(modes?mode:null))}/>{modes?.includes('continuous')&&<button onClick={()=>autoCameraControl(mode)}>Automático</button>}</div>})}{cameraOn&&!['exposureCompensation','focusDistance','colorTemperature'].some(key=>cameraCaps[key])&&<p className="fine">Esta cámara o navegador no ofrece controles manuales de imagen.</p>}<button className="modal-button" onClick={()=>setModal('')}>Guardar ajustes</button></>:<><div className="modal-icon"><CircleHelp size={22}/></div><div className="eyebrow">UN POCO DE AYUDA</div><h2>Tu cámara, tu historia.</h2><p>Activa la cámara y permite el acceso cuando tu navegador lo solicite. Puedes cambiar de cámara, mostrar la cuadrícula y elegir la orientación de la vista. El zoom y la linterna aparecen solo si tu dispositivo los admite. La vista frontal simultánea depende del teléfono y navegador y es solo una previsualización. En iPhone y iPad usa cambiar cámara; esta web no garantiza el uso de ambas cámaras a la vez.</p><p>El indicador de red muestra conexión, no intensidad de señal ni calidad de transmisión. Mantener la pantalla activa depende del navegador; el teléfono puede detener la cámara al bloquearse o cambiar de aplicación.</p><div className="modal-tip"><Info size={16}/> La conexión y transmisión a Atelier estarán disponibles en una futura actualización.</div><button className="modal-button" onClick={()=>setModal('')}>Entendido</button></>}</div></div>}
++ const connectPanel=<><div className="modal-icon"><Link2 size={22}/></div><div className="eyebrow">ATELIER + PHONE</div><h2>Conecta tu estudio</h2>{pairing?<><p>El QR de Atelier ya está cargado{pairing.label?` para «${pairing.label}»`:''}. Confirma para enviar tu cámara al estudio.</p><label>Servicio de Atelier</label><input value={pairing.ws} readOnly/><label>Código</label><input value={pairing.code.replace(/(.{4})/g,'$1-').replace(/-$/,'')} readOnly/><button className="modal-button" onClick={()=>{const ok=atelier.current?.connectWith(pairing);if(!ok)setPairingError('No se pudo iniciar la conexión.');else setModal('')}}>Conectar ahora</button><div className="modal-tip"><Wifi size={16}/> La vinculación es de un solo uso: si vence, pide otro código en Atelier.</div></>:<><p>Escanea el QR que muestra Atelier o escribe el código de 8 caracteres y la dirección del servicio.</p><label>Código de Atelier</label><input value={manualCode} onChange={e=>setManualCode(e.target.value)} placeholder="ABCD-EFGH" autoCapitalize="characters" autoCorrect="off" spellCheck={false}/><label>Servicio de señalización</label><input value={manualWs} onChange={e=>setManualWs(e.target.value)} placeholder="wss://senales.midominio.com/signal" autoCapitalize="none" autoCorrect="off" spellCheck={false}/><button className="modal-button" onClick={()=>{const ok=atelier.current?.pairWithCode(manualCode,manualWs);if(!ok)setPairingError('Revisa el código (8 caracteres) y la dirección wss://.');else setModal('')}}>Conectar con código</button><div className="modal-tip"><Wifi size={16}/> La dirección wss:// viene en el QR. Fuera de la red local también hace falta TURN.</div></>}{pairingError&&<div className="modal-tip error"><Info size={16}/> {pairingError}</div>}{link?.lastError&&<div className="modal-tip error"><Info size={16}/> {link.lastError.message}</div>}<button className="modal-button secondary" onClick={()=>setModal('')}>Cerrar</button></>;
++
++  {modal&&<div className="modal-backdrop" onClick={()=>setModal('')}><div className="modal" onClick={e=>e.stopPropagation()}><button className="close" onClick={()=>setModal('')}><X size={19}/></button>{modal==='connect'?connectPanel:modal==='settings'?<><div className="modal-icon"><Settings2 size={22}/></div><div className="eyebrow">CONFIGURACIÓN</div><h2>Ajustes de cámara</h2><p>Personaliza tu vista antes de comenzar.</p><label>CALIDAD PREFERIDA</label><div className="options">{['720p','1080p'].map(q=><button className={quality===q?'selected':''} onClick={()=>setQuality(q)} key={q}>{q} {quality===q&&<Check size={15}/>}</button>)}</div><p className="fine">La calidad real depende de tu cámara y navegador. Reinicia la cámara para aplicar cambios.</p>{cameraOn&&[['exposureCompensation','Exposición','exposureMode'],['focusDistance','Enfoque','focusMode'],['colorTemperature','Balance de blancos','whiteBalanceMode']].map(([key,label,mode])=>{const range=cameraCaps[key];const modes=cameraCaps[mode];const supportsManual=key==='exposureCompensation'||!modes||modes.includes('manual');if(!range||!supportsManual)return null;return <div className="manual-control" key={key}><label htmlFor={key}>{label.toUpperCase()} <span>{cameraInfo?.[key] ?? '—'}</span></label><input id={key} type="range" min={range.min} max={range.max} step={range.step||1} value={cameraInfo?.[key] ?? range.min} onChange={e=>applyCameraControl(key,e.target.value,key==='exposureCompensation'?null:(modes?mode:null))}/>{modes?.includes('continuous')&&<button onClick={()=>autoCameraControl(mode)}>Automático</button>}</div>})}{cameraOn&&!['exposureCompensation','focusDistance','colorTemperature'].some(key=>cameraCaps[key])&&<p className="fine">Esta cámara o navegador no ofrece controles manuales de imagen.</p>}<button className="modal-button" onClick={()=>setModal('')}>Guardar ajustes</button></>:<><div className="modal-icon"><CircleHelp size={22}/></div><div className="eyebrow">UN POCO DE AYUDA</div><h2>Tu cámara, tu historia.</h2><p>Activa la cámara y permite el acceso cuando tu navegador lo solicite. Puedes cambiar de cámara, mostrar la cuadrícula y elegir la orientación de la vista. El zoom y la linterna aparecen solo si tu dispositivo los admite. La vista frontal simultánea depende del teléfono y navegador y es solo una previsualización. En iPhone y iPad usa cambiar cámara; esta web no garantiza el uso de ambas cámaras a la vez.</p><p>El indicador de red muestra conexión, no intensidad de señal ni calidad de transmisión. Mantener la pantalla activa depende del navegador; el teléfono puede detener la cámara al bloquearse o cambiar de aplicación.</p><div className="modal-tip"><Info size={16}/> Para transmitir a Atelier, abre el QR que muestra el estudio en la app de escritorio o escribe el código y la dirección del servicio en «Conectar a Atelier».</div><button className="modal-button" onClick={()=>setModal('')}>Entendido</button></>}</div></div>}
+  </div>
+ }
+ createRoot(document.getElementById('root')).render(<App/>);
+diff --git a/src/style.css b/src/style.css
+index 92af174..e983dfc 100644
+--- a/src/style.css
++++ b/src/style.css
+@@ -24,3 +24,20 @@
+ .audio-meter{margin-top:16px}.audio-meter>div:first-child{display:flex;justify-content:space-between;color:#94a390;font-size:9px;font-weight:700;letter-spacing:1px;margin-bottom:7px}.meter-track{height:6px;background:#111712;border-radius:8px;overflow:hidden}.meter-track span{display:block;height:100%;background:linear-gradient(90deg,#bde77c 0%,#bde77c 70%,#e1c476 85%,#df7567 100%);transition:width .08s linear}.audio-meter small{display:block;color:#899688;font-size:10px;line-height:1.5;margin-top:6px}.wake-setting{margin-top:9px}.on-air-audio{position:absolute;z-index:4;left:20px;bottom:58px;display:flex;align-items:center;gap:7px;background:#151b18bb;padding:7px 9px;border:1px solid #ffffff30;border-radius:5px;font-size:9px;font-weight:700;letter-spacing:.6px}.on-air-audio .meter-track{width:72px}.manual-control{margin-top:15px}.manual-control label{margin:0 0 8px}.manual-control input{width:100%;accent-color:#c9f47d}.manual-control button{color:#c9f47d;background:none;border:0;padding:5px 0;font-size:11px}.modal{max-height:calc(100dvh - 40px);overflow-y:auto}@media(max-width:520px){.on-air-audio{left:12px;bottom:58px}}
+ .front-preview{position:absolute;z-index:5;top:65px;left:20px;width:clamp(105px,20%,210px);aspect-ratio:4/3;background:#111;border:1px solid #ffffff75;border-radius:6px;overflow:hidden;box-shadow:0 3px 15px #0008}.front-preview video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}.front-preview span{position:absolute;bottom:5px;left:5px;padding:4px 6px;background:#101610b8;border-radius:3px;font-size:8px;font-weight:700;letter-spacing:.7px}.viewfinder.expanded .front-preview,.viewfinder:fullscreen .front-preview{top:calc(max(20px,env(safe-area-inset-top)) + 52px);left:max(20px,env(safe-area-inset-left))}@media(max-width:520px){.front-preview{top:62px;left:12px;width:30%}}
+ .fullscreen-error{position:absolute;z-index:8;left:50%;bottom:max(100px,calc(env(safe-area-inset-bottom) + 80px));transform:translateX(-50%);display:flex;align-items:center;gap:10px;width:max-content;max-width:85%;padding:12px;background:#273125f2;border:1px solid #83977a;border-radius:6px;color:#fff;font-size:12px;line-height:1.4}.fullscreen-error button{background:none;border:0;color:white;display:grid;place-items:center}
++
++/* Atelier: estado del enlace en vivo (datos reales del WebSocket + WebRTC) */
++.atelier-state{display:inline-flex;align-items:center;gap:8px;font-size:11px;font-weight:700;letter-spacing:.12em;color:#8d9490;text-transform:uppercase}
++.atelier-state>span{width:8px;height:8px;border-radius:50%;background:#555;box-shadow:0 0 0 3px rgba(255,255,255,.04)}
++.atelier-state.conectado,.atelier-state.esperando{color:#9be29b}
++.atelier-state.conectado>span,.atelier-state.esperando>span{background:#53d769}
++.atelier-state.conectando,.atelier-state.reconectando{color:#ffd27a}
++.atelier-state.conectando>span,.atelier-state.reconectando>span{background:#ffb02e}
++.atelier-state.on-air{color:#ff6b6b}
++.atelier-state.on-air>span{background:#ff3b3b;animation:atelier-pulse 1.4s infinite}
++@keyframes atelier-pulse{0%,100%{box-shadow:0 0 0 0 rgba(255,59,59,.6)}50%{box-shadow:0 0 0 8px rgba(255,59,59,0)}}
++.atelier-live{display:flex;flex-direction:column;gap:8px;margin-bottom:14px}
++.atelier-live-row{display:flex;justify-content:space-between;align-items:center;font-size:11px;letter-spacing:.08em;color:#8d9490}
++.atelier-live-row strong{color:#eef1ef;font-size:12px;letter-spacing:.04em}
++.connect.disconnect{background:#2a1414;color:#ff9b9b;border:1px solid #5c2626}
++.modal-tip.error{color:#ff9b9b}
++.modal-button.secondary{background:transparent;border:1px solid #3a3f3d;color:#c9cfcb;margin-top:8px}
+-- 
+2.39.5
+

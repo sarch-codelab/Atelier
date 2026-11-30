@@ -26,6 +26,7 @@ No es otro OBS. Está pensada para el operador de aire de una televisora: interf
 - **Automatización de canal.** Tanda automática, parrilla con tiempos y playlist por carpeta.
 - **Pensada para quedar al aire.** Reconexión automática, cartel de respaldo, limitador de audio y registro de emisión en CSV.
 - **Control remoto en la red.** Grabá y cambiá de escena desde el celular; la app sirve su propia página, sin nube.
+- **Atelier Phone.** Cámara y micrófono del teléfono por WebRTC como una fuente más: código de un solo uso, QR, estado en vivo y tally al teléfono.
 
 ## Funciones
 
@@ -34,7 +35,7 @@ No es otro OBS. Está pensada para el operador de aire de una televisora: interf
 - Escenas ilimitadas y **modo estudio** con programa (PGM) y previsualización (PVW).
 - Transiciones de corte, fundido, deslizar y barrido, con duración configurable.
 - Capas con posición, tamaño, opacidad y rotación; se mueven directamente sobre el monitor de programa.
-- Diez tipos de fuente: cámara o capturadora, pantalla/ventana, video, audio, imagen, texto/cintillo, color sólido, secuencia IP MJPEG, lista de reproducción y señal profesional.
+- Once tipos de fuente: cámara o capturadora, pantalla/ventana, video, audio, imagen, texto/cintillo, color sólido, secuencia IP MJPEG, lista de reproducción, señal profesional y **Atelier Phone** (teléfono por WebRTC).
 - Multivista vivo con programa, previsualización y todas las fuentes de la escena.
 
 ### Publicidad automática
@@ -57,6 +58,16 @@ No es otro OBS. Está pensada para el operador de aire de una televisora: interf
 - La señal se decodifica y recodifica a H.264 dentro de la app y entra al motor como una fuente más, con audio, ajuste y recorte.
 - **NDI y SDI/HDMI por DeckLink** se habilitan solos si el ffmpeg configurado trae esas entradas; la app detecta el soporte y avisa cuando falta.
 - Las capturadoras HDMI/USB ya entran por **Cámara**, sin configuración adicional.
+
+### Atelier Phone
+
+- Fuente **Atelier Phone**: la cámara y el micrófono de un teléfono entran por **WebRTC** (baja latencia, peer-to-peer; TURN solo si la red lo exige).
+- Vinculación con **código de 8 caracteres y QR**, sesión temporal y botón para desconectar el teléfono.
+- Estados reales (esperando, conectando, conectado, reconectando, desconectado), reconexión con espera creciente y corte de señal.
+- **Tally**: el teléfono muestra «EN EL AIRE» solo cuando su fuente está en PGM.
+- Métricas del enlace reales: RTT, FPS recibidos, bitrate, pérdida de paquetes y cuadros descartados.
+- La PC es la que llama (oferente) y el teléfono solo responde: no se expone el control remoto ni otra API. El servicio de señalización se enciende solo cuando el operador lo activa.
+- En LAN funciona con la página que sirve la propia app; para reporteros fuera de la red hace falta un servicio WSS y TURN (documentado en [`docs/atelier-phone.md`](docs/atelier-phone.md)).
 
 ### Audio
 
@@ -127,9 +138,10 @@ El resultado queda en `release/ATELIER-<versión>-portable.exe`. Es un único ar
 
 1. **Escenas → + Fuente → Carpeta completa** para cargar un bloque de videos como lista, o elegir cámara, pantalla, video, texto y demás. Para una cámara IP o un enlace de contribución, usar **Señal profesional** (RTSP/SRT/NDI).
 2. Con **Modo estudio** activo, se prepara la siguiente escena en PVW y se manda al aire con **CORTE** o **TRANSICIÓN**.
-3. En **Anuncios**, se elige la carpeta de publicidad, el intervalo y el máximo por tanda. Con *Cortar a publicidad sin intervención* activo, la tanda entra sola; *Tanda ahora* la dispara a mano.
-4. En **Transmitir**, se pega el servidor RTMP y la clave, y se inicia la emisión.
-5. **Grabar** guarda la señal completa (incluida la tanda) en el equipo.
+3. Para un teléfono, **+ Fuente → Atelier Phone → Activar**: se muestra un código y un QR; se escanea desde el celular y la fuente aparece en la escena. Ver [Atelier Phone](docs/atelier-phone.md).
+4. En **Anuncios**, se elige la carpeta de publicidad, el intervalo y el máximo por tanda. Con *Cortar a publicidad sin intervención* activo, la tanda entra sola; *Tanda ahora* la dispara a mano.
+5. En **Transmitir**, se pega el servidor RTMP y la clave, y se inicia la emisión.
+6. **Grabar** guarda la señal completa (incluida la tanda) en el equipo.
 
 Atajos: `C` corte al aire · `T` transición · `A` tanda publicitaria · `R` grabación · `1–9` escenas.
 
@@ -143,12 +155,22 @@ Atajos: `C` corte al aire · `T` transición · `A` tanda publicitaria · `R` gr
 ### Comandos
 
 ```bash
-npm install       # dependencias
-npm run dev       # Vite + Electron con recarga en caliente
-npm run typecheck # TypeScript sin emitir
-npm run build     # typecheck + build de producción
-npm run start     # build + Electron
-npm run pack      # build + portable en release/
+npm install        # dependencias
+npm run dev        # Vite + Electron con recarga en caliente
+npm run typecheck  # TypeScript sin emitir
+npm run build      # typecheck + build de producción
+npm run start      # build + Electron
+npm run pack       # build + portable en release/
+npm test           # pruebas automáticas (protocolo, servidor y receptor)
+npm run test:unit  # pruebas rápidas sin red
+npm run test:server# servidor de señalización real + relay
+```
+
+Servicio de señalización de Atelier Phone para LAN/VPS (sin Electron):
+
+```bash
+node scripts/phone-server.mjs --port 8425 --verbose
+node scripts/phone-server.mjs --port 8443 --tls-cert fullchain.pem --tls-key privkey.pem
 ```
 
 ### Prueba de humo
@@ -163,12 +185,12 @@ ATELIER_SMOKE=1 npx electron .
 $env:ATELIER_SMOKE=1; npx electron .
 ```
 
-Verifica escaneo de carpetas, lista de reproducción, tanda publicitaria, dibujo del multivista, apertura de Ajustes/Transmitir/Anuncios, un anuncio ilegible, un cambio de escena con la tanda al aire, la reconexión automática ante la caída de ffmpeg, el puente de señal profesional (ffmpeg → fMP4 local) y el control remoto (página, token, grabación y estado). Termina con `SMOKE_OK` y código 0, o `SMOKE_FAIL`.
+Verifica escaneo de carpetas, lista de reproducción, tanda publicitaria, dibujo del multivista, apertura de Ajustes/Transmitir/Anuncios, un anuncio ilegible, un cambio de escena con la tanda al aire, la reconexión automática ante la caída de ffmpeg, el puente de señal profesional (ffmpeg → fMP4 local), el control remoto (página, token, grabación y estado) y Atelier Phone (el servicio no se abre solo, code+QR, página `/phone` y vinculación real por WebSocket). El tramo de cámara del teléfono requiere un dispositivo y no se prueba acá. Termina con `SMOKE_OK` y código 0, o `SMOKE_FAIL`.
 
 ## Arquitectura
 
 ```text
-Fuentes (cámara, pantalla, video, imagen, texto, IP, lista, RTSP/SRT/NDI)
+Fuentes (cámara, pantalla, video, imagen, texto, IP, lista, RTSP/SRT/NDI, Atelier Phone)
         │
         ▼
 StudioEngine · composición Canvas 2D + mezcla WebAudio
@@ -180,6 +202,8 @@ StudioEngine · composición Canvas 2D + mezcla WebAudio
 ```
 
 - **`electron/main.cjs`** — ventana, protocolo `atelier-media` (sirve archivos locales con soporte de *range*), diálogos, escaneo recursivo de carpetas, captura de escritorio, procesos de ffmpeg y configuración, y puente de señales profesionales (ffmpeg → fMP4 sobre HTTP local).
+- **`electron/phone/`** — Atelier Phone: servidor de vinculación y señalización (WebSocket, solo mientras la función está activa), página de referencia del teléfono, configuración, TURN y el puente de estados.
+- **`src/phone/`** — receptor WebRTC del renderer (la PC oferta, el teléfono responde), funciones puras de estados y métricas, y el puente con el motor.
 - **`electron/preload.cjs`** — API mínima `window.atelier` con aislamiento de contexto.
 - **`src/engine/engine.ts`** — motor: handles por fuente, composición, audio, transiciones, multivista, grabación, transmisión y tanda publicitaria.
 - **`src/state/store.ts`** — estado inmutable, persistencia automática en JSON y acciones.
@@ -188,15 +212,18 @@ StudioEngine · composición Canvas 2D + mezcla WebAudio
 
 ```text
 ATELIER/
-├─ electron/          proceso principal y preload
+├─ electron/          proceso principal, preload y Atelier Phone
 ├─ src/
 │  ├─ components/     interfaz (React)
 │  ├─ engine/         composición, audio y salidas
+│  ├─ phone/          receptor WebRTC y puente de Atelier Phone
 │  ├─ state/          estado, persistencia y parrilla
 │  ├─ styles.css
 │  └─ types.ts
-├─ scripts/           desarrollo y capturas
+├─ scripts/           desarrollo, capturas y servidor de señalización
+├─ tests/             pruebas automáticas de Atelier Phone
 ├─ docs/capturas/     capturas usadas en este README
+├─ docs/atelier-phone.md  contrato entre Atelier PC y Atelier Phone
 ├─ index.html
 ├─ vite.config.ts
 └─ package.json
@@ -209,6 +236,7 @@ La configuración del proyecto se guarda en `%APPDATA%/ATELIER/atelier-config.js
 ATELIER está en desarrollo activo. Lo que hoy **no** hace:
 
 - Una sola salida RTMP: sin SRT/WHIP ni varios destinos en paralelo.
+- Atelier Phone funciona en la red local con la página que sirve la app; para reporteros fuera de la red hace falta desplegar un servicio de señalización WSS y TURN (no hay servidor público incluido). El tramo de medios con teléfonos reales no se probó todavía: ver [Estado y pruebas](docs/atelier-phone.md#12-qué-está-probado-y-qué-falta).
 - Audio con una sola pista mezclada; sin compresor, puerta de ruido, EQ ni plugins VST.
 - NDI y SDI/DeckLink dependen de un ffmpeg con esas entradas; el binario incluido cubre RTSP, SRT, RTMP, HLS y UDP. Sin filtros de video ni recorte de fuentes, sin fuente de navegador (HTML).
 - Sin replay, cámara virtual ni salidas independientes de preview/multivista.
@@ -220,6 +248,7 @@ ATELIER está en desarrollo activo. Lo que hoy **no** hace:
 El plan prioriza lo que evita salir del aire y lo que una televisora necesita para facturar emisión:
 
 1. **Confiabilidad — completado en 1.1:** reconexión de la transmisión, limitador y nivelación de audio, cartel de respaldo y registro de emisión (as-run).
+   - **Atelier Phone (en curso):** recepción WebRTC, vinculación y tally implementados y probados en protocolo; falta validar medios con teléfonos reales y desplegar el servicio WSS/TURN para reporteros remotos.
 2. **Rendimiento y operación — en curso:** selección de encoder por hardware y diagnóstico ya disponibles; faltan atajos configurables y control remoto WebSocket, multivista con audímetros.
 3. **Diferenciación de canal:** tanda por reloj y pesos por campaña, cintillos con plantillas y cola de CG, filtros de audio y video básicos.
 4. **Realización competitiva con vMix:** NDI/SDI nativo sin depender del build de ffmpeg, titulación, replay y salidas independientes.

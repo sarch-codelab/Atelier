@@ -752,6 +752,231 @@ ipcMain.handle('encoder:abort', async (_event, target) => {
   return { ok: true };
 });
 
+
+/* ------------------------------------------------------------------ */
+/* atelier phone: vinculacion y senalizacion WebRTC                   */
+/* ------------------------------------------------------------------ */
+
+/**
+ * El servicio solo arranca si el operador lo activa (Ajustes o + Fuente).
+ * No hay ningun puerto abierto al iniciar la aplicacion.
+ */
+let phoneService = null;
+let phoneServicePromise = null;
+
+const phoneLog = (level, text) => {
+  const kind = level === 'error' ? 'error' : level === 'warn' ? 'warn' : 'info';
+  console.log(`[$phone] ${text}`);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('app:log', { kind, text: `Atelier Phone: ${text}` });
+  }
+};
+
+function sendToWindow(channel, payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload);
+  }
+}
+
+/** Receptor WebRTC del renderer: el proceso principal solo es transporte. */
+const phoneHost = {
+  onPeer: (link, greeting) =>
+    sendToWindow('phone:peer', { link, greeting: { ...greeting, resumed: greeting?.resumed === true } }),
+  onAnswer: (linkId, pcId, sdp) => sendToWindow('phone:answer', { linkId, pcId, sdp }),
+  onCandidate: (linkId, pcId, candidate) => sendToWindow('phone:candidate', { linkId, pcId, candidate }),
+  onRestart: (linkId, pcId, reason) => sendToWindow('phone:restart', { linkId, pcId, reason }),
+  onClose: (linkId, reason) => sendToWindow('phone:closed', { linkId, reason }),
+  onLink: (link) => sendToWindow('phone:link', link),
+  onLinks: (links) => sendToWindow('phone:links', links),
+  onTick: () => {
+    /* el renderer pide estado con phone:status cada segundo */
+  },
+};
+
+function savePhoneConfig(phone) {
+  let current = {};
+  try {
+    current = JSON.parse(fs.readFileSync(configPath(), 'utf8')) || {};
+  } catch {
+    current = {};
+  }
+  current.phone = phone;
+  try {
+    fs.writeFileSync(configPath(), JSON.stringify(current, null, 2), 'utf8');
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+}
+
+function loadPhoneConfig() {
+  try {
+    return JSON.parse(fs.readFileSync(configPath(), 'utf8')) || null;
+  } catch {
+    return null;
+  }
+}
+
+function ensurePhoneService() {
+  if (phoneService) return phoneService;
+  if (!phoneServicePromise) {
+    phoneServicePromise = import('./phone/service.mjs')
+      .then(({ PhoneService }) => {
+        phoneService = new PhoneService({
+          loadConfig: loadPhoneConfig,
+          saveConfig: savePhoneConfig,
+          host: phoneHost,
+          log: phoneLog,
+          asrun: (entry) => {
+            try {
+              const file = asrunFile();
+              if (!fs.existsSync(file)) fs.writeFileSync(file, 'fecha_hora,tipo,detalle\r\n', 'utf8');
+              fs.appendFileSync(file, `${new Date().toISOString()},${csvCell(entry.kind || 'phone')},${csvCell(entry.text || '')}\r\n`, 'utf8');
+            } catch {
+              /* el registro es opcional */
+            }
+          },
+        });
+        return phoneService;
+      })
+      .catch((err) => {
+        phoneServicePromise = null;
+        phoneLog('error', `No se pudo cargar el servicio: ${String((err && err.message) || err)}`);
+        throw err;
+      });
+  }
+  return phoneServicePromise;
+}
+
+ipcMain.handle('phone:status', async () => {
+  try {
+    const service = await ensurePhoneService();
+    return service.info();
+  } catch (err) {
+    return { v: 1, running: false, phase: 'error', links: [], warnings: [String((err && err.message) || err)] };
+  }
+});
+
+ipcMain.handle('phone:config', async () => {
+  const service = await ensurePhoneService();
+  const config = service.config();
+  const safe = { ...config };
+  delete safe.turnSecret;
+  delete safe.tlsKey;
+  delete safe.relaySecret;
+  // Secreto del túnel público (el que viene embebido en el paquete): tampoco
+  // sale del proceso principal.
+  delete safe.hostSecret;
+  // Solo se informa si hay secreto configurado, nunca su valor.
+  safe.relayConfigured = !!(config.relaySecret || config.hostSecret);
+  return { config: safe, info: service.info() };
+});
+
+ipcMain.handle('phone:setConfig', async (_event, patch = {}) => {
+  const service = await ensurePhoneService();
+  try {
+    const before = service.config();
+    const wasRunning = !!service.server?.running;
+    const settingsChanged =
+      before.port !== (patch.port ?? before.port) ||
+      String(patch.tlsCert ?? before.tlsCert) !== before.tlsCert ||
+      String(patch.tlsKey ?? before.tlsKey) !== before.tlsKey;
+    const config = service.setConfig(patch && typeof patch === 'object' ? patch : {});
+    if (patch.enabled === true && !service.server?.running) {
+      const started = await service.start();
+      if (!started.ok) return { ok: false, error: started.error, config, info: service.info() };
+    } else if (patch.enabled === false && service.server?.running) {
+      await service.stop();
+    } else if (wasRunning && settingsChanged) {
+      await service.restart();
+    }
+    const safe = { ...config };
+    delete safe.turnSecret;
+    delete safe.tlsKey;
+    return { ok: true, config: safe, info: service.info() };
+  } catch (err) {
+    return { ok: false, error: String((err && err.message) || err) };
+  }
+});
+
+ipcMain.handle('phone:start', async () => {
+  const service = await ensurePhoneService();
+  const started = await service.start();
+  service.setConfig({ enabled: true });
+  return { ...started, info: service.info() };
+});
+
+ipcMain.handle('phone:stop', async () => {
+  const service = await ensurePhoneService();
+  await service.stop();
+  service.setConfig({ enabled: false });
+  return { ok: true, info: service.info() };
+});
+
+ipcMain.handle('phone:pairing:create', async (_event, options = {}) => {
+  const service = await ensurePhoneService();
+  if (!service.server?.running) {
+    const started = await service.start();
+    if (!started.ok) {
+      return { ok: false, error: started.error || 'Atelier Phone no pudo iniciar', warnings: [], code: '' };
+    }
+    service.setConfig({ enabled: true });
+  }
+  return service.createPairing({ label: typeof options.label === 'string' ? options.label : '' });
+});
+
+ipcMain.handle('phone:pairing:cancel', async (_event, code) => {
+  const service = await ensurePhoneService();
+  return { ok: service.cancelPairing(typeof code === 'string' ? code : '') };
+});
+
+ipcMain.handle('phone:revoke', async (_event, linkId) => {
+  const service = await ensurePhoneService();
+  return service.revoke(String(linkId || ''));
+});
+
+ipcMain.handle('phone:forget', async (_event, linkId) => {
+  const service = await ensurePhoneService();
+  return service.forget(String(linkId || ''));
+});
+
+ipcMain.handle('phone:offer', async (_event, payload = {}) => {
+  const service = await ensurePhoneService();
+  const ok = service.sendOffer(
+    String(payload.linkId || ''),
+    String(payload.pcId || ''),
+    String(payload.sdp || ''),
+    { iceRestart: payload.iceRestart === true },
+  );
+  return { ok };
+});
+
+ipcMain.on('phone:candidate', (_event, payload = {}) => {
+  if (!phoneService) return;
+  phoneService.sendCandidate(String(payload.linkId || ''), String(payload.pcId || ''), payload.candidate);
+});
+
+ipcMain.on('phone:state', (_event, payload = {}) => {
+  if (!phoneService) return;
+  phoneService.setPcState(String(payload.linkId || ''), payload.state, String(payload.detail || ''));
+});
+
+ipcMain.on('phone:attached', (_event, payload = {}) => {
+  if (!phoneService) return;
+  phoneService.attach(String(payload.linkId || ''), payload.attached === true);
+});
+
+ipcMain.on('phone:metrics', (_event, payload = {}) => {
+  if (!phoneService) return;
+  phoneService.setMetrics(String(payload.linkId || ''), payload.metrics);
+});
+
+ipcMain.on('phone:tally', (_event, payload = {}) => {
+  if (!phoneService) return;
+  const entries = Array.isArray(payload.entries) ? payload.entries : [];
+  phoneService.setTally(entries);
+});
+
 /* ------------------------------------------------------------------ */
 /* files, config, system                                               */
 /* ------------------------------------------------------------------ */
@@ -767,7 +992,17 @@ ipcMain.handle('config:load', async () => {
 
 ipcMain.handle('config:save', async (_event, data) => {
   try {
-    fs.writeFileSync(configPath(), JSON.stringify(data, null, 2), 'utf8');
+    // El guardado del proyecto no incluye `phone`: se conserva la sección de
+    // Atelier Phone (y cualquier otra clave ajena) para no borrarla.
+    let previous = {};
+    try {
+      previous = JSON.parse(fs.readFileSync(configPath(), 'utf8')) || {};
+    } catch {
+      previous = {};
+    }
+    const next = data && typeof data === 'object' ? { ...data } : {};
+    if (previous.phone && next.phone === undefined) next.phone = previous.phone;
+    fs.writeFileSync(configPath(), JSON.stringify(next, null, 2), 'utf8');
     return { ok: true };
   } catch (err) {
     return { ok: false, error: String(err) };
@@ -1079,7 +1314,7 @@ function createWindow() {
           const step = (label) => console.log('[probe] ' + label);
           const api = window.__atelierSmoke || null;
           step(api ? 'api' : 'sin api');
-          const ads = { scanned: -1, playlist: false, onAir: false, painted: 0, cleared: null, brokenStart: null, brokenRecovered: null, brokenSeconds: null, sceneChangeOnAir: null, sceneChangeClean: null, streamStart: null, streamRetrying: null, streamStopped: null, streamBridge: null, streamBridgeStopped: null, remoteStart: null, remotePage: null, remoteAuth: null, remoteRecord: null, remoteState: null, remoteRecordStopped: null };
+          const ads = { scanned: -1, playlist: false, onAir: false, painted: 0, cleared: null, brokenStart: null, brokenRecovered: null, brokenSeconds: null, sceneChangeOnAir: null, sceneChangeClean: null, streamStart: null, streamRetrying: null, streamStopped: null, streamBridge: null, streamBridgeStopped: null, remoteStart: null, remotePage: null, remoteAuth: null, remoteRecord: null, remoteState: null, remoteRecordStopped: null, phoneOffByDefault: null, phoneStart: null, phonePairing: null, phonePage: null, phoneLinked: null, phoneSource: null, phoneTally: null, phoneStopped: null };
           if (api) {
             // Higiene: quita fuentes de pruebas anteriores que hayan quedado guardadas.
             for (const scene of api.getState().scenes) {
@@ -1243,6 +1478,62 @@ function createWindow() {
             ads.remoteRecordStopped = !api.engine.recording;
             await window.atelier.remote.stop();
             step('remote');
+
+            // Atelier Phone: no debe abrir puertos al iniciar; al activarlo
+            // entrega code+QR, sirve /phone y acepta una vinculacion real por
+            // WebSocket. La camara del telefono no se puede probar aca.
+            const phoneBefore = await window.atelier.phone.status();
+            ads.phoneOffByDefault = !phoneBefore.running && phoneBefore.port === null;
+            step('phone-off');
+            const phoneStart = await window.atelier.phone.start();
+            ads.phoneStart = !!phoneStart.ok && !!phoneStart.info && phoneStart.info.running;
+            const pairing = await window.atelier.phone.createPairing({ label: 'SMOKE-PHONE' });
+            ads.phonePairing = !!pairing && pairing.ok !== false && /^[A-Z2-9]{4}-[A-Z2-9]{4}$/.test(pairing.displayCode || '') && /^<svg/.test(pairing.qrSvg || '');
+            ads.phonePage = await fetch('http://127.0.0.1:' + phoneStart.info.port + '/phone')
+              .then((response) => response.text())
+              .then((html) => html.indexOf('ATELIER PHONE') >= 0)
+              .catch(() => false);
+            if (pairing && pairing.code) {
+              const socket = new WebSocket('ws://127.0.0.1:' + phoneStart.info.port + '/signal');
+              ads.phoneLinked = await new Promise((resolve) => {
+                const timer = setTimeout(() => resolve(false), 4000);
+                socket.onopen = () => socket.send(JSON.stringify({ v: 1, type: 'hello', code: pairing.code, device: { name: 'SMOKE', platform: 'test', app: 'smoke' } }));
+                socket.onmessage = (event) => {
+                  try {
+                    const message = JSON.parse(String(event.data));
+                    if (message.type === 'welcome') { clearTimeout(timer); resolve(true); }
+                  } catch { /* ignorar */ }
+                };
+                socket.onerror = () => { clearTimeout(timer); resolve(false); };
+              });
+              await new Promise((resolve) => setTimeout(resolve, 300));
+              const status = await window.atelier.phone.status();
+              ads.phoneLinked = ads.phoneLinked && status.links.length === 1 && status.links[0].state === 'esperando';
+              const phoneSource = api.createSource('phone', {
+                name: 'SMOKE-PHONE',
+                phoneLinkId: status.links[0].id,
+                fit: 'contain',
+              });
+              api.addSource(sceneId, phoneSource);
+              await new Promise((resolve) => setTimeout(resolve, 1200));
+              // El tally solo debe afirmarse si el proceso principal encuentra
+              // el socket abierto y el enlace vigente.
+              window.atelier.phone.setTally({ entries: [{ linkId: status.links[0].id, onAir: true, scene: 'EN VIVO' }] });
+              await new Promise((resolve) => setTimeout(resolve, 300));
+              ads.phoneSource = await window.atelier.phone.status()
+                .then((next) => next.links.length === 1 && next.links[0].pgm.onAir === true)
+                .catch(() => false);
+              const revoke = await window.atelier.phone.revoke(status.links[0].id);
+              await new Promise((resolve) => setTimeout(resolve, 400));
+              const afterRevoke = await window.atelier.phone.status();
+              ads.phoneTally = !!revoke.ok && (afterRevoke.links.length === 0 || afterRevoke.links[0].pgm.onAir === false);
+              api.removeSource(sceneId, phoneSource.id);
+              try { socket.close(); } catch { /* ya cerrado */ }
+            }
+            await window.atelier.phone.stop();
+            const phoneAfter = await window.atelier.phone.status();
+            ads.phoneStopped = !phoneAfter.running && phoneAfter.port === null;
+            step('phone');
 
             api.removeSource(sceneId, playlist.id);
             api.setAds(original);
@@ -1409,6 +1700,10 @@ app.whenReady().then(async () => {
 });
 
 app.on('window-all-closed', () => {
+  if (phoneService) {
+    phoneService.stop().catch(() => {});
+    phoneService = null;
+  }
   if (remoteServer) {
     try {
       remoteServer.close();

@@ -15,3 +15,7 @@ release/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# ATELIER Phone: valores embebidos del paquete (contienen secretos de servicio).
+# Se generan con `node scripts/embed-phone-config.mjs` antes de `npm run pack`.
+electron/phone/embedded.config.json

@@ -37,6 +37,16 @@ export function StatusBar() {
       )}
       {engine.streaming && <div className="status-item mono">{engine.streamBitrateKbps()} kbps</div>}
       {engine.isStreamRetrying() && <div className="status-item log-warn">reconectando…</div>}
+      {state.phone.status === 'running' && state.phone.links.length > 0 && (
+        <div className={`status-item log-${state.phone.links.some((link) => link.state === 'conectado') ? 'ok' : 'warn'}`}>
+          Phone {' '}
+          {state.phone.links.some((link) => link.state === 'conectado')
+            ? 'conectado'
+            : state.phone.links[0]
+              ? state.phone.links[0].state
+              : 'sin teléfonos'}
+        </div>
+      )}
       {stats && (
         <>
           <div className="status-item mono">CPU {stats.cpuPercent.toFixed(0)}%</div>

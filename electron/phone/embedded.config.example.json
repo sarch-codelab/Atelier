@@ -1,0 +1,15 @@
+{
+  "relayUrl": "wss://relay.atelier.tv/relay",
+  "relaySecret": "<secreto de host, mínimo 24 caracteres>",
+  "relayRoom": "atelier-phone",
+  "appUrl": "https://atelier-graphics.vercel.app/",
+  "iceServers": [
+    { "urls": "stun:stun.l.google.com:19302" },
+    { "urls": "turn:relay.atelier.tv:3478" },
+    { "urls": "turns:relay.atelier.tv:5349" }
+  ],
+  "turnUrls": ["turn:relay.atelier.tv:3478", "turns:relay.atelier.tv:5349"],
+  "turnSecret": "<secreto compartido de coturn (REST API)>",
+  "turnUsername": "atelier",
+  "turnTtlSeconds": 3600
+}

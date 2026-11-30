@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { engine } from './engine/engine';
 import { useStore } from './state/useStore';
-import { addLog, getState, setPreviewScene } from './state/store';
+import { addLog, getState, setPhoneStatus, setPreviewScene } from './state/store';
+import { phoneBridge } from './phone/bridge';
 import { TopBar } from './components/TopBar';
 import { ScenesPanel } from './components/ScenesPanel';
 import { Monitors } from './components/Monitors';
@@ -17,6 +18,11 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [broadcastOpen, setBroadcastOpen] = useState(false);
   const [addSourceOpen, setAddSourceOpen] = useState(false);
+  const tallyRef = useRef('');
+
+  useEffect(() => {
+    phoneBridge.init();
+  }, []);
 
   useEffect(() => {
     const unsubscribeLog = window.atelier?.onLog?.((payload) => {
@@ -39,11 +45,57 @@ export default function App() {
         })),
         lastError: engine.lastError,
       });
+      // Tally real de Atelier Phone: solo los enlaces cuya fuente está al aire.
+      const scene = current.scenes.find((item) => item.id === current.activeSceneId);
+      const onAir = !engine.isAdOnAir();
+      const tally = (scene?.sources || [])
+        .filter((source) => source.kind === 'phone' && source.phoneLinkId)
+        .map((source) => ({
+          linkId: source.phoneLinkId as string,
+          onAir: onAir && source.visible,
+          scene: onAir && source.visible ? scene?.name || '' : '',
+        }));
+      // Un enlace cuya fuente se eliminó también debe recibir pgm:false.
+      for (const linkId of engine.phoneTallyHints()) {
+        if (!tally.some((entry) => entry.linkId === linkId)) {
+          tally.push({ linkId, onAir: false, scene: '' });
+        }
+      }
+      const signature = tally.map((entry) => `${entry.linkId}:${entry.onAir}:${entry.scene}`).join('|');
+      if (tally.length && signature !== tallyRef.current) {
+        tallyRef.current = signature;
+        phoneBridge.publishTally(tally);
+      }
+    };
+    // Sincroniza el servicio de Atelier Phone (puerto, enlaces y avisos) sin
+    // bloquear la interfaz: si esta apagado, no se consulta nada.
+    const syncPhone = () => {
+      if (!window.atelier?.phone) return;
+      void window.atelier.phone
+        .status()
+        .then((info) => {
+          setPhoneStatus({
+            status: info.running ? 'running' : info.phase === 'error' ? 'error' : 'off',
+            enabled: info.enabled,
+            port: info.port,
+            secure: info.secure,
+            signalUrl: info.signalUrl,
+            localUrls: info.localUrls,
+            publicSignalUrl: info.publicSignalUrl,
+            appUrl: info.appUrl,
+            turn: info.turn,
+            warnings: info.warnings,
+            links: info.links,
+          });
+        })
+        .catch(() => {});
     };
     pushState();
+    syncPhone();
     const timer = window.setInterval(() => {
       setPulse((value) => value + 1);
       pushState();
+      if (getState().phone.status === 'running') syncPhone();
     }, 1000);
     return () => {
       unsubscribeLog?.();

@@ -57,6 +57,58 @@ contextBridge.exposeInMainWorld('atelier', {
   recording: {
     autoPath: (suggested) => ipcRenderer.invoke('recording:autoPath', suggested),
   },
+  phone: {
+    start: () => ipcRenderer.invoke('phone:start'),
+    stop: () => ipcRenderer.invoke('phone:stop'),
+    status: () => ipcRenderer.invoke('phone:status'),
+    config: () => ipcRenderer.invoke('phone:config'),
+    setConfig: (patch) => ipcRenderer.invoke('phone:setConfig', patch),
+    createPairing: (options) => ipcRenderer.invoke('phone:pairing:create', options),
+    cancelPairing: (code) => ipcRenderer.invoke('phone:pairing:cancel', code),
+    revoke: (linkId) => ipcRenderer.invoke('phone:revoke', linkId),
+    forget: (linkId) => ipcRenderer.invoke('phone:forget', linkId),
+    offer: (payload) => ipcRenderer.invoke('phone:offer', payload),
+    candidate: (payload) => ipcRenderer.send('phone:candidate', payload),
+    setState: (payload) => ipcRenderer.send('phone:state', payload),
+    setAttached: (payload) => ipcRenderer.send('phone:attached', payload),
+    setMetrics: (payload) => ipcRenderer.send('phone:metrics', payload),
+    setTally: (payload) => ipcRenderer.send('phone:tally', payload),
+    onPeer: (handler) => {
+      const listener = (_event, payload) => handler(payload.link, payload.greeting);
+      ipcRenderer.on('phone:peer', listener);
+      return () => ipcRenderer.removeListener('phone:peer', listener);
+    },
+    onAnswer: (handler) => {
+      const listener = (_event, payload) => handler(payload);
+      ipcRenderer.on('phone:answer', listener);
+      return () => ipcRenderer.removeListener('phone:answer', listener);
+    },
+    onCandidate: (handler) => {
+      const listener = (_event, payload) => handler(payload);
+      ipcRenderer.on('phone:candidate', listener);
+      return () => ipcRenderer.removeListener('phone:candidate', listener);
+    },
+    onRestart: (handler) => {
+      const listener = (_event, payload) => handler(payload);
+      ipcRenderer.on('phone:restart', listener);
+      return () => ipcRenderer.removeListener('phone:restart', listener);
+    },
+    onClosed: (handler) => {
+      const listener = (_event, payload) => handler(payload);
+      ipcRenderer.on('phone:closed', listener);
+      return () => ipcRenderer.removeListener('phone:closed', listener);
+    },
+    onLink: (handler) => {
+      const listener = (_event, link) => handler(link);
+      ipcRenderer.on('phone:link', listener);
+      return () => ipcRenderer.removeListener('phone:link', listener);
+    },
+    onLinks: (handler) => {
+      const listener = (_event, links) => handler(links);
+      ipcRenderer.on('phone:links', listener);
+      return () => ipcRenderer.removeListener('phone:links', listener);
+    },
+  },
   system: {
     info: () => ipcRenderer.invoke('system:info'),
     stats: () => ipcRenderer.invoke('system:stats'),

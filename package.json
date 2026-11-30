@@ -18,7 +18,13 @@
     "build": "tsc --noEmit && vite build",
     "start": "vite build && electron .",
     "typecheck": "tsc --noEmit",
-    "pack": "vite build && electron-builder --win portable"
+    "pack": "vite build && electron-builder --win portable",
+    "test": "node --test tests/signaling.test.mjs tests/phone-server.test.mjs tests/relay.test.mjs tests/relay-bridge.test.mjs tests/embedded.test.mjs tests/relay-e2e.test.mjs && tsx --test tests/retry.test.ts tests/receiver.test.ts tests/phone-service.test.ts",
+    "test:unit": "node --test tests/signaling.test.mjs && tsx --test tests/retry.test.ts tests/receiver.test.ts",
+    "test:server": "node --test tests/signaling.test.mjs tests/phone-server.test.mjs tests/relay.test.mjs tests/relay-bridge.test.mjs tests/embedded.test.mjs tests/relay-e2e.test.mjs",
+    "test:e2e": "node scripts/e2e/rtc-real.mjs",
+    "phone:server": "node scripts/phone-server.mjs",
+    "relay:server": "node scripts/relay-server.mjs"
   },
   "build": {
     "appId": "tv.atelier.studio",
@@ -28,12 +34,15 @@
     },
     "asar": true,
     "asarUnpack": [
-      "node_modules/ffmpeg-static/**"
+      "node_modules/ffmpeg-static/**",
+      "node_modules/qrcode-generator/**"
     ],
     "files": [
       "dist/**",
       "electron/**",
-      "package.json"
+      "package.json",
+      "node_modules/ws/**",
+      "node_modules/qrcode-generator/**"
     ],
     "win": {
       "target": "portable",
@@ -42,8 +51,10 @@
   },
   "dependencies": {
     "ffmpeg-static": "^5.3.0",
+    "qrcode-generator": "^2.0.4",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
@@ -52,6 +63,7 @@
     "@vitejs/plugin-react": "^6.3.0",
     "electron": "^45.5.0",
     "electron-builder": "^26.18.0",
+    "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vite": "^8.4.0"
   }
