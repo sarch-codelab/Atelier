@@ -254,7 +254,12 @@ export class PhoneService {
     const config = this.config();
     const server = this.server;
     if (!server) return '';
-    if (config.relayUrl && config.hostSecret) return config.relayUrl;
+    if (config.relayUrl && config.hostSecret) {
+      // Con el relay caído, el QR al túnel no vincula a nadie (ni en la LAN).
+      // Se cae a la señalización local mientras el puente reintenta.
+      const bridge = server.bridgeStatus();
+      if (bridge.connected !== false || !bridge.enabled) return config.relayUrl;
+    }
     if (config.publicSignalUrl) {
       // El token de relay lo agrega el proxy, nunca la URL del QR: si viajara
       // al teléfono, cualquiera podría saltarse el proxy.
@@ -284,6 +289,14 @@ export class PhoneService {
       warnings.push(
         'La app del teléfono está en HTTPS y la señalización es ws:// local: el navegador la bloqueará. Configurá un servicio de señalización con WSS (relé) o abrí la página /phone desde la PC por HTTPS.',
       );
+    }
+    if (config.relayUrl && config.hostSecret) {
+      const bridge = server.bridgeStatus();
+      if (bridge.connected === false && bridge.attempts > 0) {
+        warnings.push(
+          'El servicio de relay no responde: el QR usa la red local mientras se reintenta. Los teléfonos fuera de la LAN no van a poder vincularse hasta que vuelva.',
+        );
+      }
     }
     if (!config.publicSignalUrl && !(config.relayUrl && config.hostSecret)) {
       warnings.push(

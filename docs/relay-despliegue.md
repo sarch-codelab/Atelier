@@ -96,8 +96,12 @@ descubre en el peor momento, en exteriores.
 
 - En **Atelier Phone**, el QR y el código son los mismos de siempre.
 - La lista de teléfonos marca los que vinieron por relay.
-- Si el servidor se cae, la app **no** se rompe: los teléfonos de la LAN siguen
-  funcionando y el túnel reintenta solo (1 s, 2 s, 4 s… hasta 30 s).
+- Mientras el túnel conecta, o si el servidor se cae, el QR **vuelve solo a la
+  red local** y el panel avisa: «El servicio de relay no responde». Así el
+  noticiero nunca queda sin poder vincular, y el operador sabe por qué no
+  entran los teléfonos de afuera.
+- El túnel reintenta solo (1 s, 2 s, 4 s… hasta 30 s) y al volver el QR regresa
+  al relay sin que nadie toque nada.
 
 ## Operación diaria
 

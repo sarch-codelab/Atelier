@@ -101,6 +101,8 @@ const waitFor = async (predicate, timeoutMs = 5000) => {
 };
 
 test('el QR del operador apunta al relay, no a la LAN', async () => {
+  // El QR al túnel se usa en cuanto el puente confirma (ver `signalUrlForPhone`).
+  assert.equal(await waitFor(() => service.info().relay?.connected === true), true);
   const pairing = service.createPairing({ label: 'exteriores' });
   assert.equal(pairing.ok, true);
   assert.equal(service.info().signalUrl, `ws://127.0.0.1:${relayPort}/relay`);
@@ -198,5 +200,41 @@ test('sin relay, el servicio sigue generando QR de LAN', async () => {
     await lanOnly.stop();
     process.env.ATELIER_PHONE_RELAY_URL = `ws://127.0.0.1:${relayPort}/relay`;
     process.env.ATELIER_PHONE_RELAY_SECRET = SECRET;
+  }
+});
+
+test('si el relay no responde, el QR vuelve a la LAN y avisa', async () => {
+  // Un paquete con un relay que no existe (servidor caído o DNS malo).
+  const caido = new PhoneService({
+    config: {
+      enabled: false,
+      relayUrl: 'wss://relay-que-no-existe.invalid/relay',
+      hostSecret: 'secreto-de-prueba-con-largo-suficiente',
+      relayRoom: 'atelier-phone',
+    },
+    loadConfig: () => null,
+    saveConfig: () => {},
+    log: () => {},
+  });
+  try {
+    await caido.start();
+    // Se espera al primer reintento: ahí ya consta que no conectó.
+    const fallo = await waitFor(() => {
+      const relay = caido.info().relay;
+      return relay.enabled && relay.connected === false && relay.attempts > 0;
+    }, 8000);
+    assert.equal(fallo, true, 'el puente debe reintentar sin romper nada');
+
+    // La LAN sigue operativa y el QR no apunta a un servicio muerto.
+    assert.equal(caido.info().running, true);
+    assert.doesNotMatch(caido.info().signalUrl, /invalid/);
+    const pairing = caido.createPairing({ label: 'sala de control' });
+    assert.equal(pairing.ok, true);
+    assert.ok(
+      pairing.warnings.some((warning) => warning.includes('relay no responde')),
+      `faltó el aviso: ${pairing.warnings.join(' | ')}`,
+    );
+  } finally {
+    await caido.stop();
   }
 });
