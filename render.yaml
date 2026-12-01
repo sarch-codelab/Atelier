@@ -1,0 +1,19 @@
+# Despliegue gratuito en Render para el relay de señalización de Atelier Phone.
+# Conecta el repo en Render (Blueprint o Web Service): da un dominio fijo wss://.../relay.
+# Nota: el plan free de Render duerme tras 15 min sin tráfico (~30-50s al despertar)
+# y no abre puertos UDP para TURN (el video usa STUN gratuito P2P).
+services:
+  - type: web
+    name: atelier-relay
+    runtime: node
+    plan: free
+    buildCommand: npm install --no-save --omit=dev --no-audit --no-fund ws@8
+    startCommand: node scripts/relay-server.mjs --host 0.0.0.0
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PHONE_ALLOWED_ORIGINS
+        value: https://atelier-graphics.vercel.app
+      - key: PHONE_RELAY_STATE
+        value: /tmp/relay-state.json

@@ -79,7 +79,7 @@ const value = (name, fallback = '') => {
   return index >= 0 && args[index + 1] ? args[index + 1] : fallback;
 };
 
-const port = Number(value('port', process.env.PHONE_RELAY_PORT || '8787')) || 8787;
+const port = Number(value('port', process.env.PHONE_RELAY_PORT || process.env.PORT || '8787')) || 8787;
 const host = value('host', '0.0.0.0');
 const tlsCert = value('tls-cert', '');
 const tlsKey = value('tls-key', '');
