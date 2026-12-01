@@ -47,6 +47,7 @@
     ],
     "win": {
       "target": "portable",
+      "icon": "electron/assets/icon.png",
       "artifactName": "ATELIER-${version}-portable.exe"
     }
   },

@@ -1266,6 +1266,7 @@ function createWindow() {
     show: false,
     backgroundColor: '#0b0d10',
     title: 'ATELIER',
+    icon: path.join(__dirname, 'assets', 'icon.png'),
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
