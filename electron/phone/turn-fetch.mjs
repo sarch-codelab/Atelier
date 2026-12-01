@@ -70,7 +70,7 @@ export function createTurnFetcher({
         });
         if (!response.ok) {
           lastError = `el relay respondió ${response.status}`;
-          logger('warn', `Atelier Phone: sin credenciales TURN (${lastError})`);
+          logger('warn', `Atelier Field: sin credenciales TURN (${lastError})`);
           return null;
         }
         const parsed = parse(await response.json());
@@ -83,7 +83,7 @@ export function createTurnFetcher({
         return { urls: parsed.urls, username: parsed.username, credential: parsed.credential };
       } catch (error) {
         lastError = String(error?.message || error);
-        logger('warn', `Atelier Phone: no se pudieron pedir credenciales TURN (${lastError})`);
+        logger('warn', `Atelier Field: no se pudieron pedir credenciales TURN (${lastError})`);
         return null;
       } finally {
         inFlight = null;

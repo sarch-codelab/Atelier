@@ -16,7 +16,7 @@ import { embeddedPhoneConfig } from './embedded.mjs';
 
 export const PROTOCOL_VERSION = 1;
 
-/** Estados públicos del enlace. Son los mismos que ve Atelier Phone. */
+/** Estados públicos del enlace. Son los mismos que ve Atelier Field. */
 export const LINK_STATES = Object.freeze([
   'esperando',
   'conectando',

@@ -5,7 +5,7 @@
  * Se sirve desde el mismo servidor de señalización (HTTPS/WSS o LAN), así que
  * funciona en Safari (iOS 15+) y Chrome/Android sin instalar nada.
  *
- * En producción, Atelier Phone (la app de Vercel) debe implementar el mismo
+ * En producción, Atelier Field (la app de Vercel) debe implementar el mismo
  * contrato y usar un servicio de señalización accesible por internet.
  */
 

@@ -18,6 +18,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import { WebSocket } from 'ws';
 
@@ -26,7 +27,7 @@ import { PhoneSignalingServer } from '../electron/phone/server.mjs';
 import { PROTOCOL_VERSION } from '../electron/phone/signaling.mjs';
 
 const ORIGIN = 'https://atelier-graphics.vercel.app';
-const RELAY_SCRIPT = new URL('../scripts/relay-server.mjs', import.meta.url).pathname;
+const RELAY_SCRIPT = fileURLToPath(new URL('../scripts/relay-server.mjs', import.meta.url));
 
 let relay;
 let relayPort;
@@ -317,7 +318,7 @@ test('el token se renueva solo cuando vence (sin intervención del usuario)', as
 
 test('el empaquetador se niega a meter secretos de relay o TURN en el .exe', async () => {
   const { spawnSync } = await import('node:child_process');
-  const script = new URL('../scripts/embed-phone-config.mjs', import.meta.url).pathname;
+  const script = fileURLToPath(new URL('../scripts/embed-phone-config.mjs', import.meta.url));
   const clean = spawnSync(process.execPath, [script, '--check', '--relay', 'wss://relay.atelier.tv/relay'], {
     env: { ...process.env, PHONE_RELAY_SECRET: '', ATELIER_PHONE_TURN_SECRET: '' },
     encoding: 'utf8',

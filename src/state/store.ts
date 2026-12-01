@@ -13,7 +13,7 @@ import type {
   SourceKind,
 } from '../types';
 
-/** Atelier Phone sin servicio: no se abre ningún puerto al iniciar la app. */
+/** Atelier Field sin servicio: no se abre ningún puerto al iniciar la app. */
 export const INITIAL_PHONE_STATE: PhoneState = {
   status: 'off',
   enabled: false,
@@ -124,7 +124,7 @@ export function kindLabel(kind: SourceKind): string {
     case 'playlist':
       return 'Lista';
     case 'phone':
-      return 'Atelier Phone';
+      return 'Atelier Field';
     default:
       return 'Fuente';
   }

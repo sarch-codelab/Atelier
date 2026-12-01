@@ -1,5 +1,5 @@
 /**
- * Arranque del servicio de señalización de Atelier Phone fuera de Electron.
+ * Arranque del servicio de señalización de Atelier Field fuera de Electron.
  *
  * Uso:
  *   node scripts/phone-server.mjs [--port 8425] [--tls-cert cert.pem --tls-key key.pem]
@@ -65,7 +65,7 @@ if (!started.ok) {
 }
 
 const scheme = started.secure ? 'wss' : 'ws';
-console.log(`Atelier Phone · señalización en ${scheme}://0.0.0.0:${started.port}/signal`);
+console.log(`Atelier Field · señalización en ${scheme}://0.0.0.0:${started.port}/signal`);
 if (relaySecret) console.log('Relay público activo: el WebSocket exige ?rt=<secreto>.');
 console.log(`Página del teléfono: ${started.secure ? 'https' : 'http'}://<ip>:${started.port}/phone`);
 

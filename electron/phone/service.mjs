@@ -218,13 +218,13 @@ export class PhoneService {
     this.inFlightStart = null;
     if (!started.ok) {
       this.phase = 'error';
-      this.log('error', `Atelier Phone no pudo iniciar: ${started.error}`);
+      this.log('error', `Atelier Field no pudo iniciar: ${started.error}`);
       return { ok: false, error: started.error, info: this.info() };
     }
     this.server = server;
     this.phase = 'running';
     this.startTicker();
-    this.log('ok', `Atelier Phone disponible en el puerto ${server.port}`);
+    this.log('ok', `Atelier Field disponible en el puerto ${server.port}`);
     if (this.asrun) this.asrun({ kind: 'info', text: `phone: servicio iniciado en el puerto ${server.port}` });
     return { ok: true, info: this.info() };
   }
@@ -356,7 +356,7 @@ export class PhoneService {
   /** Genera un código nuevo y el QR correspondiente. */
   createPairing({ label = '' } = {}) {
     const server = this.server;
-    if (!server) return { ok: false, error: 'Atelier Phone no está iniciado' };
+    if (!server) return { ok: false, error: 'Atelier Field no está iniciado' };
     const config = this.config();
     const pairing = server.createPairing({ label });
     const wsUrl = this.signalUrlForPhone();
@@ -448,7 +448,7 @@ export class PhoneService {
     if (!event || !event.type) return;
     switch (event.type) {
       case 'peer': {
-        if (event.resumed) this.log('info', `Atelier Phone: ${event.link.label} volvió a la señalización`);
+        if (event.resumed) this.log('info', `Atelier Field: ${event.link.label} volvió a la señalización`);
         host?.onPeer?.(event.link, {
           iceServers: this.effectiveIceServers(),
           secure: !!this.server?.tls,

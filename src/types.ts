@@ -39,7 +39,7 @@ export interface Source {
   deviceId?: string;
   /** URL de una secuencia MJPEG (camaras IP). */
   url?: string;
-  /** Enlace de Atelier Phone (id de la sesion vinculada). */
+  /** Enlace de Atelier Field (id de la sesion vinculada). */
   phoneLinkId?: string;
   /** Formato de entrada para senales profesionales (RTSP, SRT, NDI...). */
   streamFormat?: 'auto' | 'rtsp' | 'srt' | 'http' | 'rtmp' | 'udp' | 'ndi' | 'decklink';
@@ -139,7 +139,7 @@ export interface StreamSettings {
 export type PhoneStatus = 'off' | 'starting' | 'running' | 'error';
 
 /**
- * Estado en vivo de Atelier Phone dentro del proyecto. Los enlaces y las
+ * Estado en vivo de Atelier Field dentro del proyecto. Los enlaces y las
  * metricas NO se persisten: se reconstruyen al iniciar el servicio.
  */
 export interface PhoneState {
@@ -241,7 +241,7 @@ export interface LogEntry {
 }
 
 /* ---------------------------------------------------------------- */
-/* Atelier Phone                                                    */
+/* Atelier Field                                                    */
 /* ---------------------------------------------------------------- */
 
 export type PhoneLinkState = 'esperando' | 'conectando' | 'conectado' | 'reconectando' | 'desconectado';

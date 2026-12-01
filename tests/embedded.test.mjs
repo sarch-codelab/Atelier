@@ -15,7 +15,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { embeddedPhoneConfig, loadEmbeddedPhoneConfig } from '../electron/phone/embedded.mjs';
 import {
@@ -77,7 +77,7 @@ test('el paquete instalado lee su embedded.config.json', async () => {
   try {
     await fs.copyFile(EMBEDDED_MODULE, path.join(dir, 'embedded.mjs'));
     await fs.writeFile(path.join(dir, 'embedded.config.json'), JSON.stringify(EMBEDDED));
-    const mod = await import(path.join(dir, 'embedded.mjs'));
+    const mod = await import(pathToFileURL(path.join(dir, 'embedded.mjs')).href);
     const config = mod.embeddedPhoneConfig({ env: {} });
     assert.equal(config.relayUrl, EMBEDDED.relayUrl);
     assert.equal(config.relayConfigured, true);
@@ -131,7 +131,7 @@ test('el relay público exige cifrado; ws:// solo en loopback', () => {
 
 test('el generador de paquete rechaza una configuración incompleta', () => {
   const result = spawnSync(process.execPath, ['scripts/embed-phone-config.mjs', '--check'], {
-    cwd: new URL('..', import.meta.url).pathname,
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
     env: { ...process.env, PHONE_RELAY_SECRET: '', ATELIER_PHONE_TURN_SECRET: '' },
     encoding: 'utf8',
   });
@@ -146,7 +146,7 @@ test('el generador acepta un paquete sin secretos', () => {
     process.execPath,
     ['scripts/embed-phone-config.mjs', '--check', '--relay', 'wss://relay.atelier.tv/relay'],
     {
-      cwd: new URL('..', import.meta.url).pathname,
+      cwd: fileURLToPath(new URL('..', import.meta.url)),
       env: { ...process.env, PHONE_RELAY_SECRET: '', ATELIER_PHONE_TURN_SECRET: '' },
       encoding: 'utf8',
     },

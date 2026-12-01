@@ -15,6 +15,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import net from 'node:net';
 import { after, before, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import { WebSocket } from 'ws';
 
@@ -22,7 +23,7 @@ import { PROTOCOL_VERSION } from '../electron/phone/signaling.mjs';
 
 const SECRET = 'secreto-de-prueba-para-el-relay-suficientemente-largo';
 const ORIGIN = 'https://atelier-graphics.vercel.app';
-const RELAY_SCRIPT = new URL('../scripts/relay-server.mjs', import.meta.url).pathname;
+const RELAY_SCRIPT = fileURLToPath(new URL('../scripts/relay-server.mjs', import.meta.url));
 
 let PhoneSignalingServer;
 let signaling;

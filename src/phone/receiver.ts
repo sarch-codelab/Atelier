@@ -177,7 +177,7 @@ export class PhoneReceiver {
       return;
     }
     session.restarts += 1;
-    this.host.log?.('info', `Atelier Phone: reinicio de conexión (${reason})`);
+    this.host.log?.('info', `Atelier Field: reinicio de conexión (${reason})`);
     // El contador ya se incrementó: `rebuild` no debe volver a incrementarlo o
     // el pcId no avanzaría y el teléfono seguiría con el anterior.
     this.rebuild(session, 'reconectando', 'renegociando enlace', false);
@@ -263,14 +263,14 @@ export class PhoneReceiver {
         session.restarts = 0;
         this.startStats(session);
         this.host.state(session.link.id, 'conectado', describeStream(session.stream));
-        this.host.log?.('info', `Atelier Phone: video y audio conectados (${session.link.label})`);
+        this.host.log?.('info', `Atelier Field: video y audio conectados (${session.link.label})`);
       } else if (state === 'reconectando') {
         this.host.state(session.link.id, 'reconectando', 'se perdió el enlace de medios');
         this.scheduleReconnect(session);
       } else if (state === 'desconectado') {
         this.stopStats(session);
         this.host.state(session.link.id, 'desconectado', 'conexión cerrada');
-        this.host.log?.('warn', `Atelier Phone: ${session.link.label} desconectado`);
+        this.host.log?.('warn', `Atelier Field: ${session.link.label} desconectado`);
       } else {
         this.host.state(session.link.id, 'conectando', 'negociando con el teléfono');
       }
@@ -278,7 +278,7 @@ export class PhoneReceiver {
 
     pc.oniceconnectionstatechange = () => {
       if (pc.iceConnectionState === 'failed') {
-        this.host.log?.('warn', 'Atelier Phone: ICE falló; se reintenta la conexión');
+        this.host.log?.('warn', 'Atelier Field: ICE falló; se reintenta la conexión');
         this.scheduleReconnect(session, true);
       }
     };
@@ -301,7 +301,7 @@ export class PhoneReceiver {
       await pc.setLocalDescription(offer);
       this.host.offer(session.link.id, session.pcId, pc.localDescription?.sdp || offer.sdp || '', { iceRestart: restart });
     } catch (err) {
-      this.host.log?.('error', `Atelier Phone: no se pudo crear la oferta (${String((err as Error)?.message || err)})`);
+      this.host.log?.('error', `Atelier Field: no se pudo crear la oferta (${String((err as Error)?.message || err)})`);
     }
   }
 
@@ -320,7 +320,7 @@ export class PhoneReceiver {
       // Answer tardía de una oferta anterior: no se rompe la sesión actual.
       return false;
     } catch (err) {
-      this.host.log?.('warn', `Atelier Phone: answer rechazada (${String((err as Error)?.message || err)})`);
+      this.host.log?.('warn', `Atelier Field: answer rechazada (${String((err as Error)?.message || err)})`);
       return false;
     }
   }
@@ -421,7 +421,7 @@ export class PhoneReceiver {
             this.host.state(session.link.id, 'reconectando', 'sin cuadros; el teléfono dejó de enviar');
             return;
           }
-          this.host.log?.('warn', `Atelier Phone: ${session.link.label || session.link.id} dejó de recibir cuadros; se reconecta`);
+          this.host.log?.('warn', `Atelier Field: ${session.link.label || session.link.id} dejó de recibir cuadros; se reconecta`);
           this.rebuild(session, 'reconectando', 'sin cuadros nuevos; reconectando');
         }
       } catch {

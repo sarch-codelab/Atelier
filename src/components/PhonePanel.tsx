@@ -129,8 +129,8 @@ export function PhonePanel() {
     try {
       const result = await window.atelier.phone.start();
       await refreshInfo();
-      if (!result.ok) addLog('error', result.error || 'Atelier Phone no pudo iniciar');
-      else addLog('ok', 'Atelier Phone activo: generá un código para vincular un teléfono');
+      if (!result.ok) addLog('error', result.error || 'Atelier Field no pudo iniciar');
+      else addLog('ok', 'Atelier Field activo: generá un código para vincular un teléfono');
     } finally {
       setBusy(false);
     }
@@ -172,7 +172,7 @@ export function PhonePanel() {
       setPhoneLinks([]);
       setPhonePairing(null);
       await refreshInfo();
-      addLog('info', 'Atelier Phone detenido: no queda ningún puerto abierto');
+      addLog('info', 'Atelier Field detenido: no queda ningún puerto abierto');
     } finally {
       setBusy(false);
     }
@@ -180,7 +180,7 @@ export function PhonePanel() {
 
   const addPhoneSource = (link?: PhoneLink) => {
     const chosen = link || primaryLink;
-    const name = chosen ? `Phone · ${chosen.label}` : 'Atelier Phone';
+    const name = chosen ? `Phone · ${chosen.label}` : 'Atelier Field';
     addSource(
       state.activeSceneId,
       createSource('phone', {
@@ -207,7 +207,7 @@ export function PhonePanel() {
       const result = await window.atelier?.phone?.setConfig(patch);
       if (result?.config) setConfig(result.config);
       if (!result?.ok && result?.error) addLog('error', result.error);
-      else addLog('ok', 'Configuración de Atelier Phone guardada');
+      else addLog('ok', 'Configuración de Atelier Field guardada');
       await refreshInfo();
     } finally {
       setConfigBusy(false);
@@ -246,7 +246,7 @@ export function PhonePanel() {
       </div>
 
       <p className="hint">
-        Atelier Phone recibe cámara y micrófono por WebRTC. La PC es la que llama: el teléfono solo recibe la oferta y
+        Atelier Field recibe cámara y micrófono por WebRTC. La PC es la que llama: el teléfono solo recibe la oferta y
         responde. La vinculación usa un código de un solo uso (5 minutos) y una sesión temporal que se puede cortar acá.
       </p>
       {phone.relay?.enabled && (
@@ -342,7 +342,7 @@ export function PhonePanel() {
       {phone.status !== 'running' && (
         <p className="hint">
           El servicio está apagado: no hay ningún puerto abierto. Al activarlo se levanta solo el servidor de
-          señalización de Atelier Phone, sin tocar el control remoto.
+          señalización de Atelier Field, sin tocar el control remoto.
         </p>
       )}
 
@@ -397,7 +397,7 @@ function PhoneConfigForm({
         </button>
       </div>
       <label className="field">
-        <span>URL pública de Atelier Phone</span>
+        <span>URL pública de Atelier Field</span>
         <input
           type="text"
           placeholder="https://atelier-graphics.vercel.app/"
@@ -533,7 +533,7 @@ function PhoneConfigForm({
         </button>
       </div>
       <p className="hint">
-        TURN exige un servidor propio (coturn). Sin TURN, Atelier Phone solo funciona cuando la red del teléfono permite
+        TURN exige un servidor propio (coturn). Sin TURN, Atelier Field solo funciona cuando la red del teléfono permite
         la conexión directa: mismo Wi-Fi, o internet con NAT no simétrico y STUN.
       </p>
     </div>

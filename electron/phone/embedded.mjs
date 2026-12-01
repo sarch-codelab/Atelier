@@ -4,7 +4,7 @@
  * Este archivo es lo que hace que el `.exe` funcione «en caliente»: la URL del
  * relay, el secreto de host, los servidores STUN/TURN y el secreto compartido
  * de TURN vienen escritos acá, se compilan dentro del ejecutable y el operador
- * no configura nada. Instala, abre Atelier Phone, escanea el QR y ya.
+ * no configura nada. Instala, abre Atelier Field, escanea el QR y ya.
  *
  * Cómo se rellenan para una compilación de distribución:
  *   1. `scripts/embed-phone-config.mjs` escribe `electron/phone/embedded.config.json`

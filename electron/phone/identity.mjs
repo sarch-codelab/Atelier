@@ -74,14 +74,14 @@ export class PhoneIdentity {
         };
         return this.state;
       } catch {
-        this.logger('warn', 'Atelier Phone: la identidad guardada no se pudo leer; se crea una nueva');
+        this.logger('warn', 'Atelier Field: la identidad guardada no se pudo leer; se crea una nueva');
       }
     }
 
     const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
     this.state = { privateKey, publicKey, token: '', tokenExpiresAt: 0 };
     this.save();
-    this.logger('info', 'Atelier Phone: identidad de esta instalación creada');
+    this.logger('info', 'Atelier Field: identidad de esta instalación creada');
     return this.state;
   }
 
@@ -104,7 +104,7 @@ export class PhoneIdentity {
         /* Windows no usa permisos POSIX */
       }
     } catch (error) {
-      this.logger('warn', `Atelier Phone: no se pudo guardar la identidad (${error?.message || error})`);
+      this.logger('warn', `Atelier Field: no se pudo guardar la identidad (${error?.message || error})`);
     }
   }
 

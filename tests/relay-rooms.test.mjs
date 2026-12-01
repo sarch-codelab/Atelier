@@ -20,6 +20,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import { WebSocket } from 'ws';
 
@@ -28,7 +29,7 @@ import { PhoneService } from '../electron/phone/service.mjs';
 import { parsePairingToken } from '../electron/phone/signaling.mjs';
 
 const ORIGIN = 'https://atelier-graphics.vercel.app';
-const RELAY_SCRIPT = new URL('../scripts/relay-server.mjs', import.meta.url).pathname;
+const RELAY_SCRIPT = fileURLToPath(new URL('../scripts/relay-server.mjs', import.meta.url));
 
 let relay;
 let relayPort;

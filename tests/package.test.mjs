@@ -16,6 +16,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
@@ -159,8 +160,9 @@ test('el staging del paquete se puede ejecutar como app instalada', () => {
     fs.copyFileSync(path.join(ROOT, rel), target);
   }
 
+  const oidcHref = pathToFileURL(path.join(tmp, 'electron/account/oidc.mjs')).href;
   const script = `
-    const m = await import(${JSON.stringify(path.join(tmp, 'electron/account/oidc.mjs'))});
+    const m = await import(${JSON.stringify(oidcHref)});
     const v = m.createCodeVerifier();
     const c = m.createCodeChallenge(v);
     if (v.length < 43 || c.length !== 43) throw new Error('PKCE roto');

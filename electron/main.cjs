@@ -768,7 +768,7 @@ const phoneLog = (level, text) => {
   const kind = level === 'error' ? 'error' : level === 'warn' ? 'warn' : 'info';
   console.log(`[$phone] ${text}`);
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('app:log', { kind, text: `Atelier Phone: ${text}` });
+    mainWindow.webContents.send('app:log', { kind, text: `Atelier Field: ${text}` });
   }
 };
 
@@ -832,7 +832,7 @@ function ensurePhoneService() {
         try {
           identity.load();
         } catch (err) {
-          phoneLog('warn', `Atelier Phone: no se pudo preparar la identidad (${String((err && err.message) || err)})`);
+          phoneLog('warn', `Atelier Field: no se pudo preparar la identidad (${String((err && err.message) || err)})`);
         }
         phoneService = new PhoneService({
           identity,
@@ -929,7 +929,7 @@ ipcMain.handle('phone:pairing:create', async (_event, options = {}) => {
   if (!service.server?.running) {
     const started = await service.start();
     if (!started.ok) {
-      return { ok: false, error: started.error || 'Atelier Phone no pudo iniciar', warnings: [], code: '' };
+      return { ok: false, error: started.error || 'Atelier Field no pudo iniciar', warnings: [], code: '' };
     }
     service.setConfig({ enabled: true });
   }
@@ -1004,7 +1004,7 @@ ipcMain.handle('config:load', async () => {
 ipcMain.handle('config:save', async (_event, data) => {
   try {
     // El guardado del proyecto no incluye `phone`: se conserva la sección de
-    // Atelier Phone (y cualquier otra clave ajena) para no borrarla.
+    // Atelier Field (y cualquier otra clave ajena) para no borrarla.
     let previous = {};
     try {
       previous = JSON.parse(fs.readFileSync(configPath(), 'utf8')) || {};
@@ -1499,7 +1499,7 @@ function createWindow() {
             await window.atelier.remote.stop();
             step('remote');
 
-            // Atelier Phone: no debe abrir puertos al iniciar; al activarlo
+            // Atelier Field: no debe abrir puertos al iniciar; al activarlo
             // entrega code+QR, sirve /phone y acepta una vinculacion real por
             // WebSocket. La camara del telefono no se puede probar aca.
             const phoneBefore = await window.atelier.phone.status();

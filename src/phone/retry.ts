@@ -1,5 +1,5 @@
 /**
- * Funciones puras del receptor WebRTC de Atelier Phone.
+ * Funciones puras del receptor WebRTC de Atelier Field.
  *
  * Viven aparte del receptor para poder probarlas con `node --test` sin
  * navegador: cálculos de métricas, mapeo de estados y espera creciente de

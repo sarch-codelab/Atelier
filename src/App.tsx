@@ -45,7 +45,7 @@ export default function App() {
         })),
         lastError: engine.lastError,
       });
-      // Tally real de Atelier Phone: solo los enlaces cuya fuente está al aire.
+      // Tally real de Atelier Field: solo los enlaces cuya fuente está al aire.
       const scene = current.scenes.find((item) => item.id === current.activeSceneId);
       const onAir = !engine.isAdOnAir();
       const tally = (scene?.sources || [])
@@ -67,7 +67,7 @@ export default function App() {
         phoneBridge.publishTally(tally);
       }
     };
-    // Sincroniza el servicio de Atelier Phone (puerto, enlaces y avisos) sin
+    // Sincroniza el servicio de Atelier Field (puerto, enlaces y avisos) sin
     // bloquear la interfaz: si esta apagado, no se consulta nada.
     const syncPhone = () => {
       if (!window.atelier?.phone) return;

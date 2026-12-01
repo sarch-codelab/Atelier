@@ -1,5 +1,5 @@
 /**
- * Puente de relay para Atelier Phone: señalización a través de un servicio
+ * Puente de relay para Atelier Field: señalización a través de un servicio
  * público cuando el teléfono está fuera de la LAN.
  *
  * El problema: en exteriores el teléfono está en otra red (4G, WiFi de hotel,
@@ -169,7 +169,7 @@ export function createRelayBridge({
     } catch {
       /* el servidor ya lo soltó */
     }
-    logger('info', `Atelier Phone: enlace remoto cerrado (${reason}); quedan ${remotes.size}`);
+    logger('info', `Atelier Field: enlace remoto cerrado (${reason}); quedan ${remotes.size}`);
   };
 
   const closeAll = (reason) => {
@@ -192,7 +192,7 @@ export function createRelayBridge({
     lastError = String(reason || '');
     const delay = Math.min(reconnectMaxMs, reconnectMinMs * 2 ** Math.min(attempt, 5));
     attempt += 1;
-    logger('warn', `Atelier Phone: relay sin conexión (${reason}); reintento en ${Math.round(delay / 1000)}s`);
+    logger('warn', `Atelier Field: relay sin conexión (${reason}); reintento en ${Math.round(delay / 1000)}s`);
     retryTimer = setTimeoutFn(() => {
       retryTimer = null;
       void connect();
@@ -241,7 +241,7 @@ export function createRelayBridge({
     try {
       onRemoteOpen(remote);
     } catch (error) {
-      logger('warn', `Atelier Phone: el servidor rechazó el enlace remoto (${error?.message || error})`);
+      logger('warn', `Atelier Field: el servidor rechazó el enlace remoto (${error?.message || error})`);
       closeChannel(channel, 'rechazado por el servidor');
       ws.emit('close');
       return;
@@ -255,7 +255,7 @@ export function createRelayBridge({
         /* el cierre lo maneja */
       }
     }
-    logger('info', `Atelier Phone: teléfono remoto conectado (canal ${channel}); hay ${remotes.size}`);
+    logger('info', `Atelier Field: teléfono remoto conectado (canal ${channel}); hay ${remotes.size}`);
   };
 
   /** Entrega un frame del teléfono a su enlace, como un socket real. */
@@ -265,7 +265,7 @@ export function createRelayBridge({
     try {
       entry.remote.ws.emit('message', data);
     } catch (error) {
-      logger('warn', `Atelier Phone: frame remoto inválido (${error?.message || error})`);
+      logger('warn', `Atelier Field: frame remoto inválido (${error?.message || error})`);
     }
   };
 
@@ -276,12 +276,12 @@ export function createRelayBridge({
     if (!running || socket) return snapshot();
     if (!url) {
       lastError = 'falta configuración del relay';
-      logger('warn', 'Atelier Phone: relay sin URL; se usa solo la LAN');
+      logger('warn', 'Atelier Field: relay sin URL; se usa solo la LAN');
       return snapshot();
     }
     if (!currentToken && !secret && !identity) {
       lastError = 'sin identidad de instalación';
-      logger('warn', 'Atelier Phone: no hay identidad ni token; se usa solo la LAN');
+      logger('warn', 'Atelier Field: no hay identidad ni token; se usa solo la LAN');
       return snapshot();
     }
     let ws;
@@ -333,7 +333,7 @@ export function createRelayBridge({
           return;
         }
         lastError = 'no hay identidad ni token para el relay';
-        logger('warn', 'Atelier Phone: falta identidad de instalación para el relay');
+        logger('warn', 'Atelier Field: falta identidad de instalación para el relay');
         try {
           ws.close();
         } catch {
@@ -375,7 +375,7 @@ export function createRelayBridge({
           );
         } catch (error) {
           lastError = `no se pudo firmar el desafío: ${error?.message || error}`;
-          logger('warn', `Atelier Phone: ${lastError}`);
+          logger('warn', `Atelier Field: ${lastError}`);
           try {
             ws.close();
           } catch {
@@ -406,7 +406,7 @@ export function createRelayBridge({
         attempt = 0;
         lastError = '';
         connectedAt = Date.now();
-        logger('info', 'Atelier Phone: relay conectado; los teléfonos pueden vincularse desde cualquier red');
+        logger('info', 'Atelier Field: relay conectado; los teléfonos pueden vincularse desde cualquier red');
         return;
       }
 
@@ -427,7 +427,7 @@ export function createRelayBridge({
         // Token vencido o inválido: se descarta y en el próximo intento se pide
         // identidad nueva sin que el usuario haga nada.
         if (message.code === 'expired' || message.code === 'bad-token') currentToken = '';
-        logger('warn', `Atelier Phone: el relay reporta ${lastError}`);
+        logger('warn', `Atelier Field: el relay reporta ${lastError}`);
         return;
       }
 

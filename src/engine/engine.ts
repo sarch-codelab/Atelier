@@ -5,7 +5,7 @@ import { describeStream } from '../phone/retry';
 import { buildRtmpUrl, fileStamp, mediaUrl, pickRecorderFormat, type RecorderFormat } from './media';
 import { clipsFloat, peakOfBytes } from './metering';
 
-/** Fuente de Atelier Phone sin teléfono vinculado: no se crea decodificador. */
+/** Fuente de Atelier Field sin teléfono vinculado: no se crea decodificador. */
 function phoneUnlinked(source: Source): boolean {
   return source.kind === 'phone' && !source.phoneLinkId;
 }
@@ -71,9 +71,9 @@ class StudioEngine {
 
   private ctx: CanvasRenderingContext2D | null = null;
   private handles = new Map<string, Handle>();
-  /** Última marca de «en uso» publicada por enlace de Atelier Phone. */
+  /** Última marca de «en uso» publicada por enlace de Atelier Field. */
   private phoneAttached = new Map<string, boolean>();
-  /** Enlaces de Atelier Phone que alguna fuente uso: el tally debe limpiarse al quitarlas. */
+  /** Enlaces de Atelier Field que alguna fuente uso: el tally debe limpiarse al quitarlas. */
   private phoneLinkHints = new Map<string, number>();
   private creating = new Set<string>();
   private failed = new Map<string, number>();
@@ -379,7 +379,7 @@ class StudioEngine {
   }
 
   /**
-   * Enlaces de Atelier Phone que el renderer debe mantener como «sin PGM» en
+   * Enlaces de Atelier Field que el renderer debe mantener como «sin PGM» en
    * el tally, aunque la fuente ya no esté en la escena (por ejemplo al
    * eliminar la fuente mientras el teléfono mostraba EN EL AIRE).
    */
@@ -699,7 +699,7 @@ class StudioEngine {
     }
   }
 
-  /** Stream recibido de Atelier Phone (tambien se copia en la miniatura). */
+  /** Stream recibido de Atelier Field (tambien se copia en la miniatura). */
   phoneStream(linkId: string): MediaStream | null {
     return phoneBridge.stream(linkId);
   }
@@ -844,7 +844,7 @@ class StudioEngine {
   }
 
   /**
-   * Fuente de Atelier Phone sin imagen: se muestra el estado real del enlace
+   * Fuente de Atelier Field sin imagen: se muestra el estado real del enlace
    * (esperando, conectando, reconectando, sin teléfono), nunca una imagen falsa.
    */
   private drawPhonePlaceholder(
@@ -882,7 +882,7 @@ class StudioEngine {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = error ? '#ff8b8b' : '#9fb0c3';
-    ctx.fillText(`${source.name} · Atelier Phone`, dx + dw / 2, dy + dh / 2 - size * 0.75, dw * 0.9);
+    ctx.fillText(`${source.name} · Atelier Field`, dx + dw / 2, dy + dh / 2 - size * 0.75, dw * 0.9);
     ctx.fillStyle = '#6f8298';
     ctx.font = `500 ${Math.max(10, size * 0.72)}px Inter, Segoe UI, Arial, sans-serif`;
     ctx.fillText(detail.toUpperCase(), dx + dw / 2, dy + dh / 2 + size * 0.7, dw * 0.9);

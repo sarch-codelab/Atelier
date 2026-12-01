@@ -2,7 +2,7 @@
  * ATELIER PHONE — servidor de señalización y vinculación.
  *
  * Se ejecuta en el proceso principal de ATELIER (Electron) y solo mientras el
- * operador usa Atelier Phone: no es un servicio permanente. Sirve:
+ * operador usa Atelier Field: no es un servicio permanente. Sirve:
  *
  *   GET  /phone          página de referencia para el teléfono (HTTPS/HTTP)
  *   GET  /health         estado del servicio (sin secretos)
@@ -207,7 +207,7 @@ export class PhoneSignalingServer {
 
       server.on('upgrade', (req, socket, head) => this.handleUpgrade(req, socket, head));
       server.on('error', (err) => {
-        this.logger('error', `Servidor Atelier Phone: ${String(err.message || err)}`);
+        this.logger('error', `Servidor Atelier Field: ${String(err.message || err)}`);
       });
 
       const onListenError = (err) => {
@@ -227,7 +227,7 @@ export class PhoneSignalingServer {
           this.heartbeat = setInterval(() => this.checkHeartbeat(), 10_000);
           this.heartbeat.unref?.();
         }
-        this.logger('info', `Atelier Phone escuchando en el puerto ${this.port}${this.tls ? ' (WSS)' : ''}`);
+        this.logger('info', `Atelier Field escuchando en el puerto ${this.port}${this.tls ? ' (WSS)' : ''}`);
         this.startBridge();
         resolve({ ok: true, port: this.port, secure: !!this.tls });
       };
@@ -268,7 +268,7 @@ export class PhoneSignalingServer {
       });
     }
     this.port = 0;
-    this.logger('info', 'Atelier Phone detenido');
+    this.logger('info', 'Atelier Field detenido');
     return { ok: true };
   }
 
@@ -1029,7 +1029,7 @@ export class PhoneSignalingServer {
     });
     remote.ws.on('close', () => this.handleClose(conn));
     remote.ws.on('error', () => this.handleClose(conn));
-    this.logger('info', 'Atelier Phone: teléfono remoto listo para vincularse');
+    this.logger('info', 'Atelier Field: teléfono remoto listo para vincularse');
     return conn;
   }
 
