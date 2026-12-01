@@ -16,7 +16,7 @@ const KINDS: { kind: Kinds; label: string; hint: string }[] = [
   { kind: 'color', label: 'Color sólido', hint: 'Fondos y cortinas' },
   { kind: 'mjpeg', label: 'Secuencia IP (MJPEG)', hint: 'Cámaras IP por HTTP' },
   { kind: 'stream', label: 'Señal profesional', hint: 'RTSP, SRT, RTMP, HLS, NDI o SDI' },
-  { kind: 'phone', label: 'Atelier Phone', hint: 'Cámara y micrófono desde un teléfono por WebRTC' },
+  { kind: 'phone', label: 'Atelier Field', hint: 'Cámara y micrófono desde un teléfono por WebRTC' },
 ];
 
 const baseName = (path: string) => path.split(/[\\/]/).pop() || path;
@@ -142,7 +142,7 @@ export function AddSourceModal({ onClose }: { onClose: () => void }) {
     try {
       const started = await window.atelier.phone.start();
       if (!started.ok) {
-        addLog('error', started.error || 'Atelier Phone no pudo iniciar');
+        addLog('error', started.error || 'Atelier Field no pudo iniciar');
         return;
       }
       await refreshPhone();
@@ -324,18 +324,18 @@ export function AddSourceModal({ onClose }: { onClose: () => void }) {
               {!phone || !phone.running ? (
                 <>
                   <p className="hint">
-                    Atelier Phone recibe la cámara y el micrófono de un teléfono por WebRTC. Al activarlo, ATELIER abre
+                    Atelier Field recibe la cámara y el micrófono de un teléfono por WebRTC. Al activarlo, ATELIER abre
                     únicamente el servidor de señalización de esta función: no expone el control remoto ni otras APIs.
                   </p>
                   <div className="row-actions">
                     <button className="btn btn-primary" onClick={startPhone} disabled={loading}>
-                      {loading ? 'Activando…' : 'Activar Atelier Phone'}
+                      {loading ? 'Activando…' : 'Activar Atelier Field'}
                     </button>
                     <button className="btn btn-ghost" onClick={() => setKind(null)}>
                       Volver
                     </button>
                   </div>
-                  {phone?.phase === 'error' && <p className="hint warn">No se pudo iniciar el servicio. Revisá Ajustes → Atelier Phone.</p>}
+                  {phone?.phase === 'error' && <p className="hint warn">No se pudo iniciar el servicio. Revisá Ajustes → Atelier Field.</p>}
                 </>
               ) : (
                 <>

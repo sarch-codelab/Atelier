@@ -4,6 +4,7 @@ import type {
   EncoderProbe,
   LogEntry,
   OutputSettings,
+  PhoneAccountInfo,
   PhoneInfo,
   PhoneLink,
   PhoneMetrics,
@@ -95,6 +96,26 @@ declare global {
           config?: Record<string, unknown>;
           info?: PhoneInfo;
         }>;
+        account: () => Promise<{ ok: boolean; account?: PhoneAccountInfo; error?: string; info?: PhoneInfo }>;
+        login: (payload: { email: string; password: string; apiUrl?: string }) => Promise<{
+          ok: boolean;
+          error?: string;
+          account?: PhoneAccountInfo;
+          info?: PhoneInfo;
+        }>;
+        register: (payload: { email: string; password: string; name?: string; apiUrl?: string }) => Promise<{
+          ok: boolean;
+          error?: string;
+          account?: PhoneAccountInfo;
+          info?: PhoneInfo;
+        }>;
+        logout: () => Promise<{ ok: boolean; account?: PhoneAccountInfo; info?: PhoneInfo }>;
+        revokeAccount: () => Promise<{
+          ok: boolean;
+          error?: string;
+          account?: PhoneAccountInfo;
+          info?: PhoneInfo;
+        }>;
         createPairing: (options?: { label?: string }) => Promise<PhonePairing>;
         cancelPairing: (code?: string) => Promise<{ ok: boolean }>;
         revoke: (linkId: string) => Promise<{ ok: boolean }>;
@@ -145,6 +166,7 @@ export type {
   EncoderProbe,
   LogEntry,
   OutputSettings,
+  PhoneAccountInfo,
   PhoneInfo,
   PhoneLink,
   PhoneMetrics,

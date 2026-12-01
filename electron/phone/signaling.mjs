@@ -175,13 +175,20 @@ export function validateClientMessage(raw) {
   if (type === 'hello') {
     const hasCode = typeof data.code === 'string' && normalizeCode(data.code).length > 0;
     const hasResume = typeof data.resume === 'string' && data.resume.trim().length > 0;
-    if (hasCode === hasResume) return invalid('protocol', 'hello requiere "code" o "resume", no ambos');
+    // Vinculación por cuenta: el teléfono ya entró al relay con su token y
+    // presenta el id de la cuenta del estudio. Reemplaza al código de un solo
+    // uso cuando Studio y Field comparten cuenta.
+    const hasAccount = typeof data.account === 'string' && data.account.trim().length > 0;
+    if ([hasCode, hasResume, hasAccount].filter(Boolean).length !== 1) {
+      return invalid('protocol', 'hello requiere "code", "resume" o "account", y solo uno');
+    }
     return {
       ok: true,
       message: {
         type: 'hello',
         code: hasCode ? clampString(data.code, 64) : undefined,
         resume: hasResume ? clampString(data.resume, 200) : undefined,
+        account: hasAccount ? clampString(data.account, 64) : undefined,
         device: sanitizeDevice(data.device),
       },
     };
@@ -744,6 +751,26 @@ export function normalizeRelayUrl(input) {
   return url.toString().replace(/\/$/, '');
 }
 
+/**
+ * Base de la API de cuentas. Acepta `https://host`, `https://host/api` o un
+ * `http://127.0.0.1:…` de desarrollo; nunca una ruta de WebSocket.
+ */
+export function normalizeAccountApiUrl(input) {
+  if (typeof input !== 'string' || !input.trim()) return '';
+  let url;
+  try {
+    url = new URL(input.trim());
+  } catch {
+    return '';
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return '';
+  // Sin TLS solo se tolera loopback: la contraseña viaja en el cuerpo.
+  if (url.protocol === 'http:' && !/^(127\.0\.0\.1|localhost|\[::1\])$/i.test(url.hostname)) return '';
+  url.hash = '';
+  url.search = '';
+  return url.toString().replace(/\/(api)?\/?$/, '');
+}
+
 export function normalizeAppUrl(input) {
   if (typeof input !== 'string' || !input.trim()) return '';
   try {
@@ -799,6 +826,13 @@ export function defaultPhoneConfig(options = {}) {
     hostSecret: embedded.relaySecret || '',
     /** Sala fija del relay: el teléfono no necesita conocerla. */
     relayRoom: embedded.relayRoom || 'atelier-phone',
+    /** API de cuentas del relay (https://relay.midominio.com). */
+    accountApiUrl: embedded.accountApiUrl || '',
+    accountEmail: '',
+    accountId: '',
+    accountName: '',
+    /** Token de la cuenta: es la credencial del host ante el relay. */
+    accountToken: '',
     /** URL pública del servicio de señalización (wss://host/signal). */
     publicSignalUrl: '',
     /** URL de la aplicación web del teléfono, para el QR y el enlace. */
@@ -883,6 +917,16 @@ export function resolvePhoneConfig(stored) {
       typeof stored.relayRoom === 'string' && stored.relayRoom.trim()
         ? stored.relayRoom.trim().slice(0, 64)
         : defaults.relayRoom,
+    // Cuenta del estudio. El token es una credencial de larga duración: se
+    // guarda junto al resto de la configuración y nunca se envía al renderer.
+    accountApiUrl: normalizeAccountApiUrl(stored.accountApiUrl) || defaults.accountApiUrl,
+    accountEmail: clampString(stored.accountEmail, 200),
+    accountId: /^[a-f0-9]{6,64}$/i.test(String(stored.accountId || '')) ? String(stored.accountId) : '',
+    accountName: clampString(stored.accountName, 60),
+    accountToken:
+      typeof stored.accountToken === 'string' && stored.accountToken.length >= 20
+        ? stored.accountToken.slice(0, 4096)
+        : '',
   };
 }
 

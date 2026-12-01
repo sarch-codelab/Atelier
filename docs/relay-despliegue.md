@@ -18,11 +18,11 @@ Tres piezas, y solo una se despliega:
 
 | Pieza | Dónde vive | Quién la configura |
 | --- | --- | --- |
-| Puente saliente | Dentro del `.exe` | Nadie: arranca con Atelier Phone |
+| Puente saliente | Dentro del `.exe` | Nadie: arranca con Atelier Field |
 | Relay + TURN | Un servidor (ver abajo) | El que compila el instalador, una vez |
 | Valor del relay | `embedded.config.json` dentro del `.exe` | Nadie: viaja en el paquete |
 
-El operador final instala el `.exe`, abre **Atelier Phone**, escanea el QR y el
+El operador final instala el `.exe`, abre **Atelier Field**, escanea el QR y el
 teléfono entra. No hay campos que llenar, ni puertos que abrir, ni cuentas.
 
 ## Por qué no Vercel
@@ -39,8 +39,8 @@ En un VPS limpio (Ubuntu 24.04), con un registro `A` apuntando el dominio al
 servidor y el firewall del proveedor abierto (ver tabla de abajo):
 
 ```bash
-git clone https://github.com/sarch-codelab/Atelier.git
-cd Atelier
+git clone https://github.com/sarch-codelab/Atelier-Studio.git
+cd Atelier-Studio
 sudo bash deploy/relay/setup.sh relay.atelier.tv tu@correo.com
 ```
 
@@ -107,9 +107,25 @@ todo: quien lo copie y lo ejecute vincula teléfonos desde cualquier red.
 le falte el relay, el secreto o el TURN. Es a propósito: un paquete a medias se
 descubre en el peor momento, en exteriores.
 
+## Cuentas: el paso que reemplaza al QR
+
+El mismo servidor expone la API de cuentas en `https://<dominio>/api`. Con ella,
+Studio y Field se encuentran desde cualquier red sin códigos:
+
+1. **Studio** → Atelier Field → *Cuenta de Atelier* → servicio `https://<dominio>`,
+   correo y contraseña → *Iniciar sesión*.
+2. **Field** (`/auth`) → la misma cuenta y el mismo servicio.
+3. **Field** → *Conectar con mi cuenta*.
+
+Las cuentas se guardan en el volumen `relay-data` (permisos 0600) y el cupo por
+defecto es 500 (`--max-accounts`). *Revocar accesos* en Studio invalida los
+tokens de todos los teléfonos. Para que el `.exe` traiga la dirección cargada,
+agregar `--account-api https://<dominio>` al generar la configuración embebida.
+Detalle: [cuentas-y-remoto.md](cuentas-y-remoto.md).
+
 ## Qué ve el operador
 
-- En **Atelier Phone**, el QR y el código son los mismos de siempre.
+- En **Atelier Field**, el QR y el código son los mismos de siempre.
 - La lista de teléfonos marca los que vinieron por relay.
 - Mientras el túnel conecta, o si el servidor se cae, el QR **vuelve solo a la
   red local** y el panel avisa: «El servicio de relay no responde». Así el
@@ -123,7 +139,7 @@ descubre en el peor momento, en exteriores.
 | Síntoma | Causa probable | Qué hacer |
 | --- | --- | --- |
 | El QR vincula solo en la LAN | El `.exe` se compiló sin `embedded.config.json` | Recompilar con los pasos de arriba |
-| «La PC no está conectada» en el teléfono | La PC está cerrada o sin internet | Abrir Atelier Phone; revisar `relay.connected` en la app |
+| «La PC no está conectada» en el teléfono | La PC está cerrada o sin internet | Abrir Atelier Field; revisar `relay.connected` en la app |
 | Vincula pero no hay video | TURN caído o puertos UDP cerrados | `docker compose logs turn`; abrir 49160–49200/UDP |
 | Video con cortes en 4G | Ancho de banda del TURN saturado | Ampliar el rango de puertos / subir el VPS |
 

@@ -3,15 +3,22 @@
 relay.atelier.tv {
 	encode zstd gzip
 
+	# Cuentas de Atelier: login/registro y descubrimiento del estudio.
+	handle /api/* {
+		reverse_proxy relay:8787
+	}
+
+	# Salud para el monitor.
+	handle /healthz {
+		reverse_proxy relay:8787
+	}
+
 	# El relay hace su propio control de origen; el proxy no lo pisa.
 	@websocket {
 		header Connection *Upgrade*
 		header Upgrade websocket
 	}
-	reverse_proxy @websocket relay:8787
-
-	# Salud para el monitor.
-	handle /healthz {
+	handle @websocket {
 		reverse_proxy relay:8787
 	}
 

@@ -240,7 +240,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
           </section>
 
           <section>
-            <h3>Atelier Phone</h3>
+            <h3>Atelier Field</h3>
             <PhonePanel />
           </section>
 

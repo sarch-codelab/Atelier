@@ -2,6 +2,7 @@
   "relayUrl": "wss://relay.atelier.tv/relay",
   "relaySecret": "<secreto de host, mínimo 24 caracteres>",
   "relayRoom": "atelier-phone",
+  "accountApiUrl": "https://relay.atelier.tv",
   "appUrl": "https://atelier-graphics.vercel.app/",
   "iceServers": [
     { "urls": "stun:stun.l.google.com:19302" },

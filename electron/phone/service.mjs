@@ -25,8 +25,10 @@ import {
   formatCode,
   hasMixedContentRisk,
   hasTurnServer,
+  normalizeAccountApiUrl,
   normalizeAppUrl,
   normalizePublicSignalUrl,
+  normalizeRelayUrl,
   resolvePhoneConfig,
   sanitizeIceServers,
 } from './signaling.mjs';
@@ -121,6 +123,107 @@ export class PhoneService {
     return next;
   }
 
+  /* ---------------------------------------------------------------- */
+  /* cuenta del estudio (conexión fuera de la red sin códigos)         */
+  /* ---------------------------------------------------------------- */
+
+  /** Pide a la API de cuentas. Nunca lanza: devuelve {ok, error}. */
+  async accountRequest(pathname, body, config = this.config(), { method = 'POST', token = '' } = {}) {
+    const base = normalizeAccountApiUrl(config.accountApiUrl || '');
+    if (!base) {
+      return { ok: false, error: 'Escribí la dirección del servicio de cuentas (https://…)' };
+    }
+    let response;
+    try {
+      response = await fetch(`${base}${pathname}`, {
+        method,
+        headers: {
+          ...(body ? { 'content-type': 'application/json' } : {}),
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch (error) {
+      const detail = String(error?.message || error);
+      return { ok: false, error: `No se pudo conectar con ${base}: ${detail}` };
+    }
+    let data = null;
+    try {
+      data = await response.json();
+    } catch {
+      /* respuesta sin JSON */
+    }
+    if (!response.ok || !data || data.ok === false) {
+      return { ok: false, error: data?.error || `El servicio respondió ${response.status}` };
+    }
+    return { ok: true, data };
+  }
+
+  /**
+   * Inicia sesión con la cuenta del estudio. El token queda en la
+   * configuración local (nunca en el renderer) y el relay lo usa para crear
+   * la sala privada `acc:<id>`.
+   */
+  async login({ email = '', password = '', apiUrl = '' } = {}) {
+    return this.signIn('/api/accounts/login', { email, password }, { apiUrl, fallbackName: '' });
+  }
+
+  /** Crea la cuenta y queda con la sesión iniciada. */
+  async register({ email = '', password = '', name = '', apiUrl = '' } = {}) {
+    return this.signIn('/api/accounts/register', { email, password, name }, { apiUrl, fallbackName: name });
+  }
+
+  /**
+   * Login y registro comparten el mismo cierre: guardar la sesión solo si el
+   * servicio la aceptó. Una URL mal escrita no queda pegada tras un error.
+   */
+  async signIn(pathname, body, { apiUrl = '', fallbackName = '' } = {}) {
+    const draft = apiUrl ? resolvePhoneConfig({ ...this.config(), accountApiUrl: apiUrl }) : this.config();
+    const result = await this.accountRequest(pathname, body, draft);
+    if (!result.ok) return result;
+    const { token, account } = result.data;
+    this.setConfig({
+      accountToken: token,
+      accountEmail: account?.email || body.email || '',
+      accountName: account?.name || fallbackName || '',
+      accountId: account?.id || '',
+      accountApiUrl: normalizeAccountApiUrl(draft.accountApiUrl),
+    });
+    await this.restartIfRunning();
+    return { ok: true, account: this.account(), info: this.info() };
+  }
+
+  /** Cierra la sesión: el relay deja de aceptar teléfonos de la cuenta. */
+  async logout() {
+    this.setConfig({ accountToken: '', accountEmail: '', accountId: '', accountName: '' });
+    await this.restartIfRunning();
+    return { ok: true, account: this.account(), info: this.info() };
+  }
+
+  /**
+   * Revoca los tokens de la cuenta (teléfonos perdidos, cambio de equipo) y
+   * renueva el de este Studio, que sigue conectado.
+   */
+  async revokeSessions() {
+    const config = this.config();
+    if (!config.accountToken) return { ok: false, error: 'No hay una cuenta conectada' };
+    const result = await this.accountRequest('/api/accounts/revoke', null, config, {
+      token: config.accountToken,
+    });
+    if (!result.ok) return result;
+    this.setConfig({ accountToken: result.data.token });
+    await this.restartIfRunning();
+    return { ok: true, account: this.account(), info: this.info() };
+  }
+
+  /** Reinicia el servidor de señalización solo si estaba activo. */
+  async restartIfRunning() {
+    if (!this.server?.running) return false;
+    await this.restart();
+    return true;
+  }
+
   effectiveIceServers() {
     const config = this.config();
     const provider = createTurnCredentialProvider({
@@ -141,9 +244,33 @@ export class PhoneService {
     return [...base, ...dynamic];
   }
 
+  /**
+   * URL del relay efectiva. Con cuenta alcanza con la API: el WebSocket vive
+   * en el mismo host (`/relay`), así el operador escribe una sola dirección.
+   */
+  relayUrlForAccount(config = this.config()) {
+    return config.relayUrl || normalizeRelayUrl(config.accountApiUrl || '');
+  }
+
+  /** Estado público de la cuenta (sin el token). */
+  account() {
+    const config = this.config();
+    return {
+      loggedIn: !!(config.accountToken && config.accountId),
+      email: config.accountEmail || '',
+      name: config.accountName || '',
+      id: config.accountId || '',
+      apiUrl: normalizeAccountApiUrl(config.accountApiUrl || ''),
+      relayUrl: this.relayUrlForAccount(config),
+    };
+  }
+
   /** Base para el servidor: usa ICE efectivo y permite TURN temporal. */
   serverOptions() {
     const config = this.config();
+    const relayUrl = this.relayUrlForAccount(config);
+    // Con cuenta, el relay decide la sala a partir del token (acc:<id>).
+    const accountMode = !!(config.accountToken && config.accountId && relayUrl);
     return {
       host: '0.0.0.0',
       port: config.port || 0,
@@ -159,12 +286,18 @@ export class PhoneService {
         ? [normalizeAppUrl(config.appUrl), 'https://atelier-graphics.vercel.app']
         : ['https://atelier-graphics.vercel.app'],
       relaySecret: config.relaySecret,
+      accountId: config.accountId,
       // Túnel saliente: lo que permite que un teléfono en 4G vincule sin abrir
-      // puertos. Viene configurado de fábrica dentro del paquete.
-      relay:
-        config.relayUrl && config.hostSecret
-          ? { url: config.relayUrl, secret: config.hostSecret, room: config.relayRoom }
-          : null,
+      // puertos. Con cuenta la credencial es el token del estudio y la sala es
+      // privada; sin cuenta queda el secret de host compartido del paquete.
+      relay: relayUrl && (accountMode || config.hostSecret)
+        ? {
+            url: relayUrl,
+            secret: accountMode ? config.accountToken : config.hostSecret,
+            room: accountMode ? `acc:${config.accountId}` : config.relayRoom,
+            accountId: accountMode ? config.accountId : '',
+          }
+        : null,
     };
   }
 
@@ -187,13 +320,13 @@ export class PhoneService {
     this.inFlightStart = null;
     if (!started.ok) {
       this.phase = 'error';
-      this.log('error', `Atelier Phone no pudo iniciar: ${started.error}`);
+      this.log('error', `Atelier Field no pudo iniciar: ${started.error}`);
       return { ok: false, error: started.error, info: this.info() };
     }
     this.server = server;
     this.phase = 'running';
     this.startTicker();
-    this.log('ok', `Atelier Phone disponible en el puerto ${server.port}`);
+    this.log('ok', `Atelier Field disponible en el puerto ${server.port}`);
     if (this.asrun) this.asrun({ kind: 'info', text: `phone: servicio iniciado en el puerto ${server.port}` });
     return { ok: true, info: this.info() };
   }
@@ -254,11 +387,12 @@ export class PhoneService {
     const config = this.config();
     const server = this.server;
     if (!server) return '';
-    if (config.relayUrl && config.hostSecret) {
+    const relayUrl = this.relayUrlForAccount(config);
+    if (relayUrl && (config.accountToken || config.hostSecret)) {
       // Con el relay caído, el QR al túnel no vincula a nadie (ni en la LAN).
       // Se cae a la señalización local mientras el puente reintenta.
       const bridge = server.bridgeStatus();
-      if (bridge.connected !== false || !bridge.enabled) return config.relayUrl;
+      if (bridge.connected !== false || !bridge.enabled) return relayUrl;
     }
     if (config.publicSignalUrl) {
       // El token de relay lo agrega el proxy, nunca la URL del QR: si viajara
@@ -278,7 +412,7 @@ export class PhoneService {
   /** Genera un código nuevo y el QR correspondiente. */
   createPairing({ label = '' } = {}) {
     const server = this.server;
-    if (!server) return { ok: false, error: 'Atelier Phone no está iniciado' };
+    if (!server) return { ok: false, error: 'Atelier Field no está iniciado' };
     const config = this.config();
     const pairing = server.createPairing({ label });
     const wsUrl = this.signalUrlForPhone();
@@ -290,7 +424,8 @@ export class PhoneService {
         'La app del teléfono está en HTTPS y la señalización es ws:// local: el navegador la bloqueará. Configurá un servicio de señalización con WSS (relé) o abrí la página /phone desde la PC por HTTPS.',
       );
     }
-    if (config.relayUrl && config.hostSecret) {
+    const relayUrl = this.relayUrlForAccount(config);
+    if (relayUrl && (config.accountToken || config.hostSecret)) {
       const bridge = server.bridgeStatus();
       if (bridge.connected === false && bridge.attempts > 0) {
         warnings.push(
@@ -298,7 +433,10 @@ export class PhoneService {
         );
       }
     }
-    if (!config.publicSignalUrl && !(config.relayUrl && config.hostSecret)) {
+    if (config.accountToken && !this.account().apiUrl) {
+      warnings.push('La cuenta está iniciada pero falta la dirección del servicio (https://…) para que Field la encuentre.');
+    }
+    if (!config.publicSignalUrl && !(relayUrl && (config.accountToken || config.hostSecret))) {
       warnings.push(
         'La señalización es local (LAN). Para reporteros fuera del estudio configurá un servicio público WSS y, si hace falta, TURN.',
       );
@@ -365,7 +503,7 @@ export class PhoneService {
     if (!event || !event.type) return;
     switch (event.type) {
       case 'peer': {
-        if (event.resumed) this.log('info', `Atelier Phone: ${event.link.label} volvió a la señalización`);
+        if (event.resumed) this.log('info', `Atelier Field: ${event.link.label} volvió a la señalización`);
         host?.onPeer?.(event.link, {
           iceServers: this.effectiveIceServers(),
           secure: !!this.server?.tls,
@@ -508,6 +646,7 @@ export class PhoneService {
       // Estado del túnel público: lo que la interfaz muestra como «fuera de la
       // LAN listo». Nunca incluye el secreto del host.
       relay: server ? server.bridgeStatus() : { enabled: false },
+      account: this.account(),
       warnings: this.warnings(),
     };
   }

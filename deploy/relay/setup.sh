@@ -67,10 +67,17 @@ say "4/7 Generando secretos"
 cd "$HERE"
 if [[ -f .env ]]; then
   echo ".env ya existe: se conservan los secretos actuales"
+  # El dominio puede haber cambiado: se actualiza sin tocar los secretos.
+  if grep -q '^PHONE_PUBLIC_HOST=' .env; then
+    sed -i "s/^PHONE_PUBLIC_HOST=.*/PHONE_PUBLIC_HOST=${DOMAIN}/" .env
+  else
+    echo "PHONE_PUBLIC_HOST=${DOMAIN}" >> .env
+  fi
 else
   umask 077
   {
     echo "PHONE_RELAY_SECRET=$(openssl rand -base64 36 | tr -d '\n')"
+    echo "PHONE_PUBLIC_HOST=${DOMAIN}"
     echo "PHONE_ALLOWED_ORIGINS=https://atelier-graphics.vercel.app"
     echo "TURN_SECRET=$(openssl rand -base64 36 | tr -d '\n')"
     echo "TURN_REALM=${DOMAIN}"
@@ -121,6 +128,20 @@ El relay está en marcha. Para compilar el .exe, en la máquina que empaqueta:
 
 Copia ese bloque ahora: los secretos no se vuelven a mostrar y no están en git.
 Después, guardarlo en el gestor de contraseñas del canal.
+
+Cuentas (opcional, recomendado): el relay ya expone la API en
+https://${DOMAIN}/api. En Atelier Studio → Atelier Field → «Cuenta de Atelier»
+usá:
+
+  Servicio de cuentas   https://${DOMAIN}
+  Correo / contraseña   (la cuenta que elija el canal)
+
+En Atelier Field (/auth) se usa la misma cuenta y el mismo servicio. Con eso
+Studio y Field se encuentran desde cualquier red, sin códigos.
+
+Para compilar Field con el servicio ya cargado:
+
+  VITE_ATELIER_API=https://${DOMAIN} npm run build
 
 Estado:   docker compose ps
 Registros: docker compose logs -f relay

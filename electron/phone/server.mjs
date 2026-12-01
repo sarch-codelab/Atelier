@@ -2,7 +2,7 @@
  * ATELIER PHONE — servidor de señalización y vinculación.
  *
  * Se ejecuta en el proceso principal de ATELIER (Electron) y solo mientras el
- * operador usa Atelier Phone: no es un servicio permanente. Sirve:
+ * operador usa Atelier Field: no es un servicio permanente. Sirve:
  *
  *   GET  /phone          página de referencia para el teléfono (HTTPS/HTTP)
  *   GET  /health         estado del servicio (sin secretos)
@@ -138,6 +138,8 @@ export class PhoneSignalingServer {
      * siendo WebRTC (P2P o TURN). Sin esto, todo funciona solo en la LAN.
      */
     this.relay = options.relay && options.relay.url && options.relay.secret ? options.relay : null;
+    /** Id de la cuenta del estudio. Solo esta cuenta puede entrar sin código. */
+    this.accountId = typeof options.accountId === 'string' ? options.accountId : this.relay?.accountId || '';
     this.bridge = null;
 
     this.httpServer = null;
@@ -195,7 +197,7 @@ export class PhoneSignalingServer {
 
       server.on('upgrade', (req, socket, head) => this.handleUpgrade(req, socket, head));
       server.on('error', (err) => {
-        this.logger('error', `Servidor Atelier Phone: ${String(err.message || err)}`);
+        this.logger('error', `Servidor Atelier Field: ${String(err.message || err)}`);
       });
 
       const onListenError = (err) => {
@@ -215,7 +217,7 @@ export class PhoneSignalingServer {
           this.heartbeat = setInterval(() => this.checkHeartbeat(), 10_000);
           this.heartbeat.unref?.();
         }
-        this.logger('info', `Atelier Phone escuchando en el puerto ${this.port}${this.tls ? ' (WSS)' : ''}`);
+        this.logger('info', `Atelier Field escuchando en el puerto ${this.port}${this.tls ? ' (WSS)' : ''}`);
         this.startBridge();
         resolve({ ok: true, port: this.port, secure: !!this.tls });
       };
@@ -256,7 +258,7 @@ export class PhoneSignalingServer {
       });
     }
     this.port = 0;
-    this.logger('info', 'Atelier Phone detenido');
+    this.logger('info', 'Atelier Field detenido');
     return { ok: true };
   }
 
@@ -584,8 +586,7 @@ export class PhoneSignalingServer {
         close(conn.ws, CLOSE.RESUME_FAILED, 'sesión vencida');
         return;
       }
-      const occupied = this.links.list().filter((item) => item.id !== link.id && item.ws && !item.revoked);
-      if (occupied.length >= this.maxLinks) {
+      if (!this.hasCapacity(link.id)) {
         this.send(conn, {
           v: PROTOCOL_VERSION,
           type: 'error',
@@ -597,6 +598,50 @@ export class PhoneSignalingServer {
       }
       resumed = true;
       this.logger('info', `${link.label}: reconectado por sesión`);
+    } else if (hello.account) {
+      // Vinculación por cuenta: solo un canal que llegó por el relay (que ya
+      // verificó el token) y solo si la cuenta es la de este estudio. Así el
+      // id de cuenta no sirve como llave desde la LAN.
+      if (!conn.remote) {
+        this.send(conn, {
+          v: PROTOCOL_VERSION,
+          type: 'error',
+          code: 'unsupported',
+          message: 'La vinculación por cuenta requiere el relay público',
+        });
+        close(conn.ws, CLOSE.UNAUTHORIZED, 'cuenta solo por relay');
+        return;
+      }
+      // `conn.account` lo escribe el relay al autenticar el `join`. Debe estar
+      // presente y coincidir: si no, un canal que llegó por el relay con el
+      // secreto compartido podría reclamar cualquier cuenta conociendo su id.
+      if (!this.accountId || hello.account !== this.accountId || conn.account !== this.accountId) {
+        this.send(conn, {
+          v: PROTOCOL_VERSION,
+          type: 'error',
+          code: 'bad_code',
+          message: 'Ese teléfono no pertenece a la cuenta de este estudio',
+        });
+        close(conn.ws, CLOSE.UNAUTHORIZED, 'cuenta distinta');
+        return;
+      }
+      if (!this.hasCapacity()) {
+        this.send(conn, {
+          v: PROTOCOL_VERSION,
+          type: 'error',
+          code: 'capacity',
+          message: 'ATELIER ya tiene el número máximo de teléfonos',
+        });
+        close(conn.ws, CLOSE.CAPACITY, 'sin cupo');
+        return;
+      }
+      link = this.links.create({
+        label: hello.device?.name || 'Teléfono de la cuenta',
+        peer: hello.device,
+      });
+      link.remote = true;
+      link.viaAccount = true;
+      this.logger('ok', `Teléfono de la cuenta ${this.accountId} vinculado sin código`);
     } else {
       const attempt = this.pairings.attempt(hello.code, conn.ip);
       if (!attempt.ok) {
@@ -611,10 +656,7 @@ export class PhoneSignalingServer {
         close(conn.ws, attempt.error === 'rate_limited' ? CLOSE.SLOW : CLOSE.UNAUTHORIZED, attempt.message);
         return;
       }
-      const active = this.links
-        .list()
-        .filter((item) => !item.revoked && (item.ws || item.everConnected));
-      if (active.length >= this.maxLinks) {
+      if (!this.hasCapacity()) {
         this.send(conn, {
           v: PROTOCOL_VERSION,
           type: 'error',
@@ -711,6 +753,14 @@ export class PhoneSignalingServer {
   pairingToken({ code, label = '', signalUrl = '', appUrl = '' } = {}) {
     const token = encodePairingToken({ ws: signalUrl, code, label });
     return { token, url: buildPairingUrl(appUrl, token) };
+  }
+
+  /** Cupo de teléfonos. `excludeId` al reanudar el mismo enlace. */
+  hasCapacity(excludeId = '') {
+    const active = this.links
+      .list()
+      .filter((item) => item.id !== excludeId && !item.revoked && (item.ws || item.everConnected));
+    return active.length < this.maxLinks;
   }
 
   listLinks() {
@@ -905,6 +955,7 @@ export class PhoneSignalingServer {
     this.bridge = createRelayBridge({
       url: this.relay.url,
       secret: this.relay.secret,
+      accountToken: this.relay.accountId ? this.relay.secret : '',
       room: this.relay.room,
       logger: this.logger,
       onRemoteOpen: (remote) => this.attachRemote(remote),
@@ -941,6 +992,8 @@ export class PhoneSignalingServer {
       connectedAt: this.now(),
       remote: true,
       channel: remote.channel || '',
+      // El relay ya verificó la cuenta de este canal; el hello debe coincidir.
+      account: remote.account || '',
       helloTimer: setTimeout(() => {
         if (!conn.hello) close(remote.ws, CLOSE.UNAUTHORIZED, 'sin hello');
       }, 10_000),
@@ -954,7 +1007,7 @@ export class PhoneSignalingServer {
     });
     remote.ws.on('close', () => this.handleClose(conn));
     remote.ws.on('error', () => this.handleClose(conn));
-    this.logger('info', 'Atelier Phone: teléfono remoto listo para vincularse');
+    this.logger('info', 'Atelier Field: teléfono remoto listo para vincularse');
     return conn;
   }
 

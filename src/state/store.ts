@@ -124,7 +124,7 @@ export function kindLabel(kind: SourceKind): string {
     case 'playlist':
       return 'Lista';
     case 'phone':
-      return 'Atelier Phone';
+      return 'Atelier Field';
     default:
       return 'Fuente';
   }

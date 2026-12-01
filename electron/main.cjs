@@ -768,7 +768,7 @@ const phoneLog = (level, text) => {
   const kind = level === 'error' ? 'error' : level === 'warn' ? 'warn' : 'info';
   console.log(`[$phone] ${text}`);
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('app:log', { kind, text: `Atelier Phone: ${text}` });
+    mainWindow.webContents.send('app:log', { kind, text: `Atelier Field: ${text}` });
   }
 };
 
@@ -867,6 +867,9 @@ ipcMain.handle('phone:config', async () => {
   // Secreto del túnel público (el que viene embebido en el paquete): tampoco
   // sale del proceso principal.
   delete safe.hostSecret;
+  // El token de la cuenta es una credencial de larga duración: no viaja al
+  // renderer ni a las herramientas de desarrollo.
+  delete safe.accountToken;
   // Solo se informa si hay secreto configurado, nunca su valor.
   safe.relayConfigured = !!(config.relaySecret || config.hostSecret);
   return { config: safe, info: service.info() };
@@ -893,10 +896,59 @@ ipcMain.handle('phone:setConfig', async (_event, patch = {}) => {
     const safe = { ...config };
     delete safe.turnSecret;
     delete safe.tlsKey;
+    delete safe.accountToken;
+    delete safe.hostSecret;
     return { ok: true, config: safe, info: service.info() };
   } catch (err) {
     return { ok: false, error: String((err && err.message) || err) };
   }
+});
+
+/* Cuenta del estudio: la misma que Field usa para entrar sin códigos. */
+ipcMain.handle('phone:account', async () => {
+  try {
+    const service = await ensurePhoneService();
+    return { ok: true, account: service.account(), info: service.info() };
+  } catch (err) {
+    return { ok: false, error: String((err && err.message) || err) };
+  }
+});
+
+ipcMain.handle('phone:account:login', async (_event, payload = {}) => {
+  const service = await ensurePhoneService();
+  const result = await service.login({
+    email: String(payload.email || ''),
+    password: String(payload.password || ''),
+    apiUrl: String(payload.apiUrl || ''),
+  });
+  if (!result.ok) return result;
+  if (!service.server?.running) await service.start();
+  service.setConfig({ enabled: true });
+  return { ...result, info: service.info() };
+});
+
+ipcMain.handle('phone:account:register', async (_event, payload = {}) => {
+  const service = await ensurePhoneService();
+  const result = await service.register({
+    email: String(payload.email || ''),
+    password: String(payload.password || ''),
+    name: String(payload.name || ''),
+    apiUrl: String(payload.apiUrl || ''),
+  });
+  if (!result.ok) return result;
+  if (!service.server?.running) await service.start();
+  service.setConfig({ enabled: true });
+  return { ...result, info: service.info() };
+});
+
+ipcMain.handle('phone:account:logout', async () => {
+  const service = await ensurePhoneService();
+  return service.logout();
+});
+
+ipcMain.handle('phone:account:revoke', async () => {
+  const service = await ensurePhoneService();
+  return service.revokeSessions();
 });
 
 ipcMain.handle('phone:start', async () => {

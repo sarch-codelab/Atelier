@@ -10,21 +10,22 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/sarch-codelab/Atelier.git"
+    "url": "https://github.com/sarch-codelab/Atelier-Studio.git"
   },
-  "homepage": "https://github.com/sarch-codelab/Atelier#readme",
+  "homepage": "https://github.com/sarch-codelab/Atelier-Studio#readme",
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "build": "tsc --noEmit && vite build",
     "start": "vite build && electron .",
     "typecheck": "tsc --noEmit",
     "pack": "vite build && electron-builder --win portable",
-    "test": "node --test tests/signaling.test.mjs tests/phone-server.test.mjs tests/relay.test.mjs tests/relay-bridge.test.mjs tests/embedded.test.mjs tests/relay-e2e.test.mjs && tsx --test tests/retry.test.ts tests/receiver.test.ts tests/phone-service.test.ts",
+    "test": "node --test tests/signaling.test.mjs tests/phone-server.test.mjs tests/relay.test.mjs tests/relay-bridge.test.mjs tests/embedded.test.mjs tests/relay-e2e.test.mjs tests/accounts.test.mjs tests/verify-relay.test.mjs && tsx --test tests/retry.test.ts tests/receiver.test.ts tests/phone-service.test.ts",
     "test:unit": "node --test tests/signaling.test.mjs && tsx --test tests/retry.test.ts tests/receiver.test.ts",
-    "test:server": "node --test tests/signaling.test.mjs tests/phone-server.test.mjs tests/relay.test.mjs tests/relay-bridge.test.mjs tests/embedded.test.mjs tests/relay-e2e.test.mjs",
+    "test:server": "node --test tests/signaling.test.mjs tests/phone-server.test.mjs tests/relay.test.mjs tests/relay-bridge.test.mjs tests/embedded.test.mjs tests/relay-e2e.test.mjs tests/accounts.test.mjs tests/verify-relay.test.mjs",
     "test:e2e": "node scripts/e2e/rtc-real.mjs",
     "phone:server": "node scripts/phone-server.mjs",
-    "relay:server": "node scripts/relay-server.mjs"
+    "relay:server": "node scripts/relay-server.mjs",
+    "verify:relay": "node scripts/verify-relay.mjs"
   },
   "build": {
     "appId": "tv.atelier.studio",

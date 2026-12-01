@@ -834,7 +834,7 @@ class StudioEngine {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = error ? '#ff8b8b' : '#9fb0c3';
-    ctx.fillText(`${source.name} · Atelier Phone`, dx + dw / 2, dy + dh / 2 - size * 0.75, dw * 0.9);
+    ctx.fillText(`${source.name} · Atelier Field`, dx + dw / 2, dy + dh / 2 - size * 0.75, dw * 0.9);
     ctx.fillStyle = '#6f8298';
     ctx.font = `500 ${Math.max(10, size * 0.72)}px Inter, Segoe UI, Arial, sans-serif`;
     ctx.fillText(detail.toUpperCase(), dx + dw / 2, dy + dh / 2 + size * 0.7, dw * 0.9);

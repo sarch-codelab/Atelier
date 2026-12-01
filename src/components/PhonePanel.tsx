@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { PHONE_STATE_LABEL, addLog, addSource, createSource, setPhoneLinks, setPhonePairing, setPhoneStatus } from '../state/store';
 import { useStore } from '../state/useStore';
-import type { PhoneInfo, PhoneLink, PhoneMetrics, PhoneSenderStats } from '../types';
+import type { PhoneAccountInfo, PhoneInfo, PhoneLink, PhoneMetrics, PhoneSenderStats } from '../types';
 
 const formatMs = (seconds: number) => {
   const total = Math.max(0, Math.ceil(seconds));
@@ -116,6 +116,7 @@ export function PhonePanel() {
       appUrl: info.appUrl,
       turn: info.turn,
       relay: info.relay,
+      account: info.account,
       warnings: info.warnings,
       links: info.links,
     });
@@ -127,8 +128,8 @@ export function PhonePanel() {
     try {
       const result = await window.atelier.phone.start();
       await refreshInfo();
-      if (!result.ok) addLog('error', result.error || 'Atelier Phone no pudo iniciar');
-      else addLog('ok', 'Atelier Phone activo: generá un código para vincular un teléfono');
+      if (!result.ok) addLog('error', result.error || 'Atelier Field no pudo iniciar');
+      else addLog('ok', 'Atelier Field activo: generá un código para vincular un teléfono');
     } finally {
       setBusy(false);
     }
@@ -170,7 +171,7 @@ export function PhonePanel() {
       setPhoneLinks([]);
       setPhonePairing(null);
       await refreshInfo();
-      addLog('info', 'Atelier Phone detenido: no queda ningún puerto abierto');
+      addLog('info', 'Atelier Field detenido: no queda ningún puerto abierto');
     } finally {
       setBusy(false);
     }
@@ -178,7 +179,7 @@ export function PhonePanel() {
 
   const addPhoneSource = (link?: PhoneLink) => {
     const chosen = link || primaryLink;
-    const name = chosen ? `Phone · ${chosen.label}` : 'Atelier Phone';
+    const name = chosen ? `Phone · ${chosen.label}` : 'Atelier Field';
     addSource(
       state.activeSceneId,
       createSource('phone', {
@@ -205,7 +206,7 @@ export function PhonePanel() {
       const result = await window.atelier?.phone?.setConfig(patch);
       if (result?.config) setConfig(result.config);
       if (!result?.ok && result?.error) addLog('error', result.error);
-      else addLog('ok', 'Configuración de Atelier Phone guardada');
+      else addLog('ok', 'Configuración de Atelier Field guardada');
       await refreshInfo();
     } finally {
       setConfigBusy(false);
@@ -243,8 +244,10 @@ export function PhonePanel() {
         </div>
       </div>
 
+      <PhoneAccountCard account={phone.account} onChanged={refreshInfo} />
+
       <p className="hint">
-        Atelier Phone recibe cámara y micrófono por WebRTC. La PC es la que llama: el teléfono solo recibe la oferta y
+        Atelier Field recibe cámara y micrófono por WebRTC. La PC es la que llama: el teléfono solo recibe la oferta y
         responde. La vinculación usa un código de un solo uso (5 minutos) y una sesión temporal que se puede cortar acá.
       </p>
       {phone.relay?.enabled && (
@@ -254,6 +257,12 @@ export function PhonePanel() {
                 phone.relay.phones ? ` (${phone.relay.phones} conectado${phone.relay.phones === 1 ? '' : 's'})` : ''
               }.`
             : `Conectando con el servicio de relay${phone.relay.attempts ? ` (intento ${phone.relay.attempts})` : ''}… Los teléfonos de la LAN funcionan igual.`}
+        </p>
+      )}
+      {phone.account?.loggedIn && phone.relay?.enabled && !phone.relay.connected && phone.relay.lastError && (
+        <p className="hint warn">
+          La cuenta no pudo registrarse en el relay ({phone.relay.lastError}). Si el token venció, cerrá y volvé a
+          iniciar sesión.
         </p>
       )}
       {phone.warnings.map((warning) => (
@@ -334,7 +343,7 @@ export function PhonePanel() {
       {phone.status !== 'running' && (
         <p className="hint">
           El servicio está apagado: no hay ningún puerto abierto. Al activarlo se levanta solo el servidor de
-          señalización de Atelier Phone, sin tocar el control remoto.
+          señalización de Atelier Field, sin tocar el control remoto.
         </p>
       )}
 
@@ -345,6 +354,184 @@ export function PhonePanel() {
           onSave={saveConfig}
           onClose={() => setShowAdvanced(false)}
         />
+      )}
+    </div>
+  );
+}
+
+/**
+ * Cuenta del estudio.
+ *
+ * Es la forma de que Field entre desde cualquier red sin códigos: Studio y
+ * Field inician sesión con la misma cuenta y el relay los encuentra en una
+ * sala privada (`acc:<id>`). El token se queda en el proceso principal.
+ */
+function PhoneAccountCard({ account, onChanged }: { account?: PhoneAccountInfo; onChanged: () => Promise<void> }) {
+  const [mode, setMode] = useState<'login' | 'register'>('login');
+  const [email, setEmail] = useState(account?.email || '');
+  const [password, setPassword] = useState('');
+  const [name, setName] = useState(account?.name || '');
+  const [apiUrl, setApiUrl] = useState(account?.apiUrl || '');
+  // La dirección viene embebida en el paquete: el operador no la ve salvo que
+  // pida cambiarla. Si falta, el campo aparece para poder configurarla.
+  const [editService, setEditService] = useState<boolean | null>(null);
+  const showServiceInput = editService ?? !account?.apiUrl;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (account?.email) setEmail(account.email);
+    if (account?.apiUrl) setApiUrl(account.apiUrl);
+    if (account?.name) setName(account.name);
+  }, [account?.email, account?.apiUrl, account?.name]);
+
+  const submit = async () => {
+    if (!window.atelier?.phone) return;
+    setBusy(true);
+    setError('');
+    try {
+      const payload = { email: email.trim(), password, apiUrl: apiUrl.trim(), ...(mode === 'register' ? { name } : {}) };
+      const result =
+        mode === 'register'
+          ? await window.atelier.phone.register(payload)
+          : await window.atelier.phone.login(payload);
+      if (!result.ok) {
+        setError(result.error || 'No se pudo iniciar sesión');
+        addLog('warn', result.error || 'No se pudo iniciar sesión');
+        return;
+      }
+      setPassword('');
+      setEditService(null);
+      addLog('ok', `Cuenta de Atelier conectada: ${result.account?.email || email}`);
+      await onChanged();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const logout = async () => {
+    setBusy(true);
+    try {
+      await window.atelier?.phone?.logout();
+      setPassword('');
+      addLog('info', 'Cuenta de Atelier desconectada');
+      await onChanged();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const revoke = async () => {
+    setBusy(true);
+    setError('');
+    try {
+      const result = await window.atelier?.phone?.revokeAccount();
+      if (!result?.ok) {
+        setError(result?.error || 'No se pudieron revocar los accesos');
+        return;
+      }
+      addLog('ok', 'Accesos de teléfonos revocados: los tokens anteriores ya no valen');
+      await onChanged();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="phone-account">
+      <div className="section-head">
+        <h3>Cuenta de Atelier</h3>
+        <span className={`tag ${account?.loggedIn ? 'tag-live' : ''}`}>
+          {account?.loggedIn ? 'conectada' : 'sin cuenta'}
+        </span>
+      </div>
+
+      {account?.loggedIn ? (
+        <>
+          <p className="hint">
+            <strong>{account.email}</strong> · estudio <code>{account.id}</code>
+          </p>
+          <p className={`hint ${account.relayUrl ? '' : 'warn'}`}>
+            {account.relayUrl
+              ? `Abrí Atelier Field en cualquier red e iniciá sesión con esta misma cuenta: el teléfono entra a tu estudio sin códigos (${account.relayUrl}).`
+              : 'Falta la dirección del servicio de cuentas: no se puede llegar desde internet.'}
+          </p>
+          {error && <p className="hint warn">{error}</p>}
+          <div className="row-actions">
+            <button
+              className="btn btn-small btn-ghost"
+              onClick={revoke}
+              disabled={busy}
+              title="Invalida los tokens de todos los teléfonos vinculados a la cuenta"
+            >
+              Revocar accesos
+            </button>
+            <button className="btn btn-small btn-ghost" onClick={logout} disabled={busy}>
+              Desconectar cuenta
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          <p className="hint">
+            Con una cuenta, Atelier Field entra a tu estudio desde otra red sin escribir códigos. El código y el QR de
+            abajo siguen funcionando para invitados.
+          </p>
+          {showServiceInput ? (
+            <label className="field">
+              <span>Servicio de cuentas (https://…)</span>
+              <input
+                type="url"
+                placeholder="https://relay.midominio.com"
+                value={apiUrl}
+                onChange={(event) => setApiUrl(event.target.value)}
+              />
+            </label>
+          ) : (
+            <p className="hint">
+              Servicio: <code>{apiUrl.replace(/^https?:\/\//, '')}</code>{' '}
+              <button className="btn btn-small btn-ghost" onClick={() => setEditService(true)}>
+                Cambiar
+              </button>
+            </p>
+          )}
+          <label className="field">
+            <span>Correo</span>
+            <input
+              type="email"
+              autoComplete="email"
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+            />
+          </label>
+          {mode === 'register' && (
+            <label className="field">
+              <span>Nombre del estudio (opcional)</span>
+              <input type="text" maxLength={60} value={name} onChange={(event) => setName(event.target.value)} />
+            </label>
+          )}
+          <label className="field">
+            <span>Contraseña</span>
+            <input
+              type="password"
+              autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+            />
+          </label>
+          {error && <p className="hint warn">{error}</p>}
+          <div className="row-actions">
+            <button className="btn btn-small btn-primary" onClick={submit} disabled={busy}>
+              {busy ? 'Conectando…' : mode === 'register' ? 'Crear cuenta' : 'Iniciar sesión'}
+            </button>
+            <button
+              className="btn btn-small btn-ghost"
+              onClick={() => setMode(mode === 'register' ? 'login' : 'register')}
+            >
+              {mode === 'register' ? 'Ya tengo cuenta' : 'Crear cuenta'}
+            </button>
+          </div>
+        </>
       )}
     </div>
   );
@@ -389,7 +576,7 @@ function PhoneConfigForm({
         </button>
       </div>
       <label className="field">
-        <span>URL pública de Atelier Phone</span>
+        <span>URL pública de Atelier Field</span>
         <input
           type="text"
           placeholder="https://atelier-graphics.vercel.app/"
@@ -525,7 +712,7 @@ function PhoneConfigForm({
         </button>
       </div>
       <p className="hint">
-        TURN exige un servidor propio (coturn). Sin TURN, Atelier Phone solo funciona cuando la red del teléfono permite
+        TURN exige un servidor propio (coturn). Sin TURN, Atelier Field solo funciona cuando la red del teléfono permite
         la conexión directa: mismo Wi-Fi, o internet con NAT no simétrico y STUN.
       </p>
     </div>

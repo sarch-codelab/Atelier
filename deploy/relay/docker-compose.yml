@@ -19,13 +19,18 @@ services:
     # Se monta el relay tal cual vive en el repo: no hay copia que se desfase.
     volumes:
       - ../../scripts/relay-server.mjs:/app/relay-server.mjs:ro
+      - ../../scripts/relay-accounts.mjs:/app/relay-accounts.mjs:ro
+      - relay-data:/data
       - relay-node-modules:/app/node_modules
     command: >
       sh -c "npm install --omit=dev --no-audit --no-fund ws@8 &&
              node relay-server.mjs --host 0.0.0.0 --port 8787
+             --data /data/accounts.json
+             --public-url https://${PHONE_PUBLIC_HOST:?falta PHONE_PUBLIC_HOST}
              --origin ${PHONE_ALLOWED_ORIGINS:-https://atelier-graphics.vercel.app}"
     environment:
       PHONE_RELAY_SECRET: ${PHONE_RELAY_SECRET:?falta PHONE_RELAY_SECRET}
+      PHONE_PUBLIC_HOST: ${PHONE_PUBLIC_HOST:?falta PHONE_PUBLIC_HOST}
       PHONE_ALLOWED_ORIGINS: ${PHONE_ALLOWED_ORIGINS:-https://atelier-graphics.vercel.app}
     ports:
       - "127.0.0.1:8787:8787"
@@ -66,5 +71,7 @@ services:
 
 volumes:
   relay-node-modules:
+  # Cuentas y tokens firmados: sobreviven a reinicios y actualizaciones.
+  relay-data:
   caddy-data:
   caddy-config:

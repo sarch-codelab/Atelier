@@ -34,6 +34,8 @@ const FACTORY = Object.freeze({
   relaySecret: '',
   /** Sala del relay. Fija: el teléfono no necesita saberla. */
   relayRoom: 'atelier-phone',
+  /** API de cuentas del mismo relay (https://relay.midominio.com). */
+  accountApiUrl: '',
   /** Servidores ICE que se reparten al teléfono (STUN y TURN). */
   iceServers: [],
   /** Credenciales TURN temporales (coturn REST), si el relay las emite. */
@@ -82,6 +84,7 @@ function fromEnv(env) {
     relayUrl: clean(env.ATELIER_PHONE_RELAY_URL),
     relaySecret: clean(env.ATELIER_PHONE_RELAY_SECRET, 256),
     relayRoom: clean(env.ATELIER_PHONE_RELAY_ROOM, 64),
+    accountApiUrl: clean(env.ATELIER_PHONE_ACCOUNT_API, 400),
     iceServers: [],
     turnUrls: cleanList(String(env.ATELIER_PHONE_TURN_URLS || '').split(',')),
     turnSecret: clean(env.ATELIER_PHONE_TURN_SECRET, 256),
@@ -116,6 +119,7 @@ export function loadEmbeddedPhoneConfig({ env = process.env, readFile = readEmbe
     relayUrl: pick('relayUrl', FACTORY.relayUrl, 400),
     relaySecret: pick('relaySecret', FACTORY.relaySecret, 256),
     relayRoom: pick('relayRoom', FACTORY.relayRoom, 64),
+    accountApiUrl: pick('accountApiUrl', FACTORY.accountApiUrl, 400),
     iceServers,
     turnUrls,
     turnSecret: pick('turnSecret', FACTORY.turnSecret, 256),

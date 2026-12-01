@@ -154,6 +154,8 @@ export interface PhoneState {
   turn: boolean;
   /** Túnel público para teléfonos fuera de la LAN (viene embebido). */
   relay?: PhoneRelayInfo;
+  /** Cuenta del estudio: con ella Field entra desde cualquier red. */
+  account?: PhoneAccountInfo;
   warnings: string[];
   links: PhoneLink[];
   error: string | null;
@@ -329,7 +331,24 @@ export interface PhoneInfo {
   turn: boolean;
   /** Túnel público: lo que permite vincular un teléfono en otra red. */
   relay?: PhoneRelayInfo;
+  /** Cuenta del estudio y su servicio. */
+  account?: PhoneAccountInfo;
   warnings: string[];
+}
+
+/**
+ * Cuenta del estudio. `loggedIn` significa que Studio tiene un token válido
+ * guardado; el token en sí nunca llega al renderer.
+ */
+export interface PhoneAccountInfo {
+  loggedIn: boolean;
+  email: string;
+  name: string;
+  id: string;
+  /** Base de la API de cuentas (https://…). */
+  apiUrl: string;
+  /** WebSocket público que se usa para el túnel. */
+  relayUrl: string;
 }
 
 /**
@@ -385,6 +404,12 @@ export interface PhoneConfig {
   tlsKey: string;
   allowLocalProxy: boolean;
   allowInsecureLocal: boolean;
+  relayUrl?: string;
+  relayRoom?: string;
+  accountApiUrl?: string;
+  accountEmail?: string;
+  accountName?: string;
+  accountId?: string;
 }
 
 export interface PhoneConfigView {

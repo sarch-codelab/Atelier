@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import net from 'node:net';
 import { after, before, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import { WebSocket } from 'ws';
 
@@ -21,7 +22,9 @@ import { parsePairingToken } from '../electron/phone/signaling.mjs';
 
 const SECRET = 'secreto-de-host-embebido-en-el-paquete-123456';
 const ORIGIN = 'https://atelier-graphics.vercel.app';
-const RELAY_SCRIPT = new URL('../scripts/relay-server.mjs', import.meta.url).pathname;
+// En Windows `URL.pathname` devuelve `/C:/…` y `spawn` lo interpreta como
+// `C:\C:\…`. `fileURLToPath` es la forma portable de pasar una ruta nativa.
+const RELAY_SCRIPT = fileURLToPath(new URL('../scripts/relay-server.mjs', import.meta.url));
 
 let relay;
 let relayPort;

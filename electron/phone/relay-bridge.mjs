@@ -1,5 +1,5 @@
 /**
- * Puente de relay para Atelier Phone: señalización a través de un servicio
+ * Puente de relay para Atelier Field: señalización a través de un servicio
  * público cuando el teléfono está fuera de la LAN.
  *
  * El problema: en exteriores el teléfono está en otra red (4G, WiFi de hotel,
@@ -92,7 +92,10 @@ class RelaySocket {
  *
  * @param {object} options
  * @param {string} options.url URL `wss://…` del servicio.
- * @param {string} options.secret Secreto de host (lo entrega el servicio).
+ * @param {string} options.secret Secreto de host o token de la cuenta.
+ * @param {string} [options.accountToken] Token de la cuenta del estudio. Si
+ *   viene, el relay registra la PC en la sala privada `acc:<id>` y los
+ *   teléfonos de la misma cuenta entran sin código.
  * @param {string} [options.room] Sala; por defecto la que asigna el relay.
  * @param {(remote:object)=>void} [options.onRemoteOpen] Cada teléfono nuevo:
  *   el servidor debe registrarlo con `server.attachRemote(remote)`. Después de
@@ -104,6 +107,7 @@ class RelaySocket {
 export function createRelayBridge({
   url = '',
   secret = '',
+  accountToken = '',
   room = '',
   onRemoteOpen = () => {},
   logger = () => {},
@@ -155,7 +159,7 @@ export function createRelayBridge({
     } catch {
       /* el servidor ya lo soltó */
     }
-    logger('info', `Atelier Phone: enlace remoto cerrado (${reason}); quedan ${remotes.size}`);
+    logger('info', `Atelier Field: enlace remoto cerrado (${reason}); quedan ${remotes.size}`);
   };
 
   const closeAll = (reason) => {
@@ -178,7 +182,7 @@ export function createRelayBridge({
     lastError = String(reason || '');
     const delay = Math.min(reconnectMaxMs, reconnectMinMs * 2 ** Math.min(attempt, 5));
     attempt += 1;
-    logger('warn', `Atelier Phone: relay sin conexión (${reason}); reintento en ${Math.round(delay / 1000)}s`);
+    logger('warn', `Atelier Field: relay sin conexión (${reason}); reintento en ${Math.round(delay / 1000)}s`);
     retryTimer = setTimeoutFn(() => {
       retryTimer = null;
       void connect();
@@ -187,7 +191,7 @@ export function createRelayBridge({
   };
 
   /** Abre un canal nuevo: cada teléfono es una conexión propia del servidor. */
-  const openChannel = (channel) => {
+  const openChannel = (channel, account = '') => {
     if (remotes.has(channel)) return;
     const ws = new RelaySocket(WebSocket.OPEN);
     // `send` del servidor ya entrega JSON serializado: se envuelve tal cual.
@@ -221,13 +225,15 @@ export function createRelayBridge({
       helloTimer: null,
       remote: true,
       channel,
+      /** Cuenta con la que el relay ya autenticó este canal (si vino con `join`). */
+      account: String(account || '').slice(0, 64),
     };
     remotes.set(channel, { remote, socket: ws });
     // El servidor arma el `conn` (su propio temporizador de hello, etc.).
     try {
       onRemoteOpen(remote);
     } catch (error) {
-      logger('warn', `Atelier Phone: el servidor rechazó el enlace remoto (${error?.message || error})`);
+      logger('warn', `Atelier Field: el servidor rechazó el enlace remoto (${error?.message || error})`);
       closeChannel(channel, 'rechazado por el servidor');
       ws.emit('close');
       return;
@@ -241,7 +247,7 @@ export function createRelayBridge({
         /* el cierre lo maneja */
       }
     }
-    logger('info', `Atelier Phone: teléfono remoto conectado (canal ${channel}); hay ${remotes.size}`);
+    logger('info', `Atelier Field: teléfono remoto conectado (canal ${channel}); hay ${remotes.size}`);
   };
 
   /** Entrega un frame del teléfono a su enlace, como un socket real. */
@@ -251,7 +257,7 @@ export function createRelayBridge({
     try {
       entry.remote.ws.emit('message', data);
     } catch (error) {
-      logger('warn', `Atelier Phone: frame remoto inválido (${error?.message || error})`);
+      logger('warn', `Atelier Field: frame remoto inválido (${error?.message || error})`);
     }
   };
 
@@ -260,9 +266,10 @@ export function createRelayBridge({
    */
   async function connect() {
     if (!running || socket) return snapshot();
-    if (!url || !secret) {
+    const credential = accountToken || secret;
+    if (!url || !credential) {
       lastError = 'falta configuración del relay';
-      logger('warn', 'Atelier Phone: relay sin URL o sin secreto; se usa solo la LAN');
+      logger('warn', 'Atelier Field: relay sin URL o sin secreto; se usa solo la LAN');
       return snapshot();
     }
     let ws;
@@ -270,7 +277,7 @@ export function createRelayBridge({
       // El secreto va en la cabecera, no en el query: no queda en logs de proxies.
       ws = new WebSocket(url, {
         headers: {
-          authorization: `Bearer ${secret}`,
+          authorization: `Bearer ${credential}`,
           'x-atelier-relay': String(RELAY_PROTOCOL),
         },
         maxPayload: MAX_FRAME_BYTES,
@@ -294,7 +301,16 @@ export function createRelayBridge({
 
     ws.on('open', () => {
       try {
-        ws.send(JSON.stringify({ v: RELAY_PROTOCOL, type: 'register', role: 'host', room: room || undefined }));
+        // Con cuenta la sala la decide el relay a partir del token: el cliente
+        // no puede elegir una sala ajena.
+        ws.send(
+          JSON.stringify({
+            v: RELAY_PROTOCOL,
+            type: 'register',
+            role: 'host',
+            room: accountToken ? undefined : room || undefined,
+          }),
+        );
       } catch {
         /* el cierre lo maneja */
       }
@@ -320,13 +336,13 @@ export function createRelayBridge({
         attempt = 0;
         lastError = '';
         connectedAt = Date.now();
-        logger('info', 'Atelier Phone: relay conectado; los teléfonos pueden vincularse desde cualquier red');
+        logger('info', 'Atelier Field: relay conectado; los teléfonos pueden vincularse desde cualquier red');
         return;
       }
 
       if (message.type === 'phone-joined') {
         const channel = String(message.channel || '').slice(0, 64);
-        if (channel) openChannel(channel);
+        if (channel) openChannel(channel, message.account);
         return;
       }
 
@@ -338,7 +354,7 @@ export function createRelayBridge({
 
       if (message.type === 'error') {
         lastError = message.message || 'error del relay';
-        logger('warn', `Atelier Phone: el relay reporta ${lastError}`);
+        logger('warn', `Atelier Field: el relay reporta ${lastError}`);
         return;
       }
 
@@ -399,11 +415,6 @@ export function createRelayBridge({
     /** Teléfonos remotos activos, por canal. */
     get remotes() {
       return remotes;
-    },
-    /** Reenvía al teléfono un frame originado en la PC (lo usa `RelaySocket.send`). */
-    forward(data, channel) {
-      if (!channel) return false;
-      return sendRawTo(channel, data);
     },
   };
 }

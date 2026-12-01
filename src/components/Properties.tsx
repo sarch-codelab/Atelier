@@ -22,15 +22,15 @@ function PhoneSourcePanel({ source, links }: { source: Source; links: PhoneLink[
   return (
     <>
       <div className="section-head">
-        <h3>Atelier Phone</h3>
+        <h3>Atelier Field</h3>
         <span className={`phone-pill ${link?.state || 'desconectado'}`}>
           {link ? PHONE_STATE_LABEL[link.state] || link.state : 'Sin teléfono'}
         </span>
       </div>
       {!source.phoneLinkId && (
         <p className="hint">
-          Esta fuente está esperando un teléfono. Vinculá uno desde <strong>+ Fuente → Atelier Phone</strong> o desde
-          Ajustes → Atelier Phone.
+          Esta fuente está esperando un teléfono. Vinculá uno desde <strong>+ Fuente → Atelier Field</strong> o desde
+          Ajustes → Atelier Field.
         </p>
       )}
       {link && (

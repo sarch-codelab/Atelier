@@ -46,6 +46,16 @@ const turnSecret = value('turn-secret', process.env.ATELIER_PHONE_TURN_SECRET ||
 const turnUsername = value('turn-user', process.env.ATELIER_PHONE_TURN_USER || 'atelier');
 const appUrl = value('app', process.env.ATELIER_PHONE_APP_URL || 'https://atelier-graphics.vercel.app/');
 const stun = values('stun');
+// La API de cuentas vive en el mismo host que el relay; el operador no tiene
+// que escribirla: "Cuenta de Atelier" ya aparece con la dirección del canal.
+let accountApiUrl = value('account-api', process.env.ATELIER_PHONE_ACCOUNT_API || '');
+if (!accountApiUrl && /^wss?:\/\//i.test(relayUrl)) {
+  try {
+    accountApiUrl = `https://${new URL(relayUrl).host}`;
+  } catch {
+    accountApiUrl = '';
+  }
+}
 
 const problems = [];
 if (!relayUrl) problems.push('falta --relay wss://…/relay');
@@ -59,6 +69,7 @@ const config = {
   relayUrl,
   relaySecret,
   relayRoom: value('room', 'atelier-phone'),
+  accountApiUrl,
   appUrl,
   iceServers: [
     ...(stun.length ? stun : ['stun:stun.l.google.com:19302']).map((urls) => ({ urls })),

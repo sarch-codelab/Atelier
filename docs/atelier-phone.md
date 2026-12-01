@@ -1,5 +1,8 @@
 # Atelier Phone
 
+> En la interfaz, esta función se llama **Atelier Field**. El módulo, la carpeta
+> `electron/phone/` y este documento conservan el nombre técnico «Atelier Phone».
+
 **Cámara y micrófono del teléfono como una fuente más de ATELIER.**
 
 Atelier Phone lleva el video y el audio de un teléfono (iPhone con Safari,
@@ -161,6 +164,29 @@ Cupos y tiempos por defecto:
 
 Desconectar desde la PC revoca la sesión: el socket se cierra con código
 `1000`, el teléfono recibe `close` y no puede volver con `resume`.
+
+### 3.4 Vinculación por cuenta (sin código)
+
+Studio y Field pueden compartir una **cuenta de Atelier**. En ese caso el
+código de un solo uso no hace falta:
+
+1. la PC inicia sesión (`POST /api/accounts/login` del relay) y guarda el token;
+2. el puente saliente se registra con ese token y el relay le asigna la sala
+   privada `acc:<id>`;
+3. el teléfono, ya autenticado con el mismo token, envía por el relay
+   `{v:1, type:"join", token}` y recibe `{v:1, type:"joined", room}`;
+4. después del `join`, el teléfono manda
+   `{v:1, type:"hello", account:"<id>", device:{…}}`.
+
+Reglas del servidor de la PC:
+
+- `hello.account` solo se acepta si el canal **llegó por el relay** y el id
+  coincide con la cuenta que la PC tiene iniciada; desde la LAN se rechaza;
+- si otra cuenta intenta entrar, el relay responde `error` y cierra;
+- la sesión, el tally, las métricas y la revocación funcionan igual que en el camino por código.
+
+El QR y el código siguen vigentes para invitados y para instalaciones sin
+cuentas. Guía completa de despliegue y uso: [cuentas-y-remoto.md](cuentas-y-remoto.md).
 
 ---
 

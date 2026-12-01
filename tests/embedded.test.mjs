@@ -15,7 +15,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { embeddedPhoneConfig, loadEmbeddedPhoneConfig } from '../electron/phone/embedded.mjs';
 import {
@@ -77,7 +77,8 @@ test('el paquete instalado lee su embedded.config.json', async () => {
   try {
     await fs.copyFile(EMBEDDED_MODULE, path.join(dir, 'embedded.mjs'));
     await fs.writeFile(path.join(dir, 'embedded.config.json'), JSON.stringify(EMBEDDED));
-    const mod = await import(path.join(dir, 'embedded.mjs'));
+    // En Windows hay que importar con file://: el cargador ESM rechaza `C:\…`.
+    const mod = await import(pathToFileURL(path.join(dir, 'embedded.mjs')).href);
     const config = mod.embeddedPhoneConfig({ env: {} });
     assert.equal(config.relayUrl, EMBEDDED.relayUrl);
     assert.equal(config.relayConfigured, true);
@@ -131,7 +132,7 @@ test('el relay público exige cifrado; ws:// solo en loopback', () => {
 
 test('el generador de paquete rechaza una configuración incompleta', () => {
   const result = spawnSync(process.execPath, ['scripts/embed-phone-config.mjs', '--check'], {
-    cwd: new URL('..', import.meta.url).pathname,
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
     env: { ...process.env, PHONE_RELAY_SECRET: '' },
     encoding: 'utf8',
   });
@@ -167,7 +168,7 @@ test('el TURN embebido genera credenciales temporales (sin ellas el teléfono no
         turnTtlSeconds: 3600,
       }),
     );
-    const { PhoneService: PackService } = await import(path.join(moduleDir, 'service.mjs'));
+    const { PhoneService: PackService } = await import(pathToFileURL(path.join(moduleDir, 'service.mjs')).href);
     const service = new PackService({ loadConfig: () => null, saveConfig: () => {}, log: () => {} });
     try {
       const ice = service.effectiveIceServers();
