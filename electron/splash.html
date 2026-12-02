@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <title>ATELIER</title>
+    <style>
+      :root { color-scheme: dark; }
+      * { box-sizing: border-box; }
+      html, body { width: 100%; height: 100%; margin: 0; background: transparent; overflow: hidden; }
+      body {
+        display: grid;
+        place-items: center;
+        font-family: "Segoe UI", system-ui, sans-serif;
+        -webkit-app-region: drag;
+        user-select: none;
+      }
+      .card {
+        position: relative;
+        width: 100%;
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 26px;
+        overflow: hidden;
+        border: 1px solid #2b352b;
+        border-radius: 18px;
+        background: radial-gradient(120% 90% at 50% 0%, #1a211a 0%, #111512 55%, #0d100f 100%);
+        box-shadow: 0 24px 70px rgba(0, 0, 0, 0.55);
+        transition: opacity 0.24s ease, transform 0.24s ease;
+      }
+      /* main.cjs agrega esta clase antes de destruir la ventana. */
+      body.closing .card {
+        opacity: 0;
+        transform: scale(0.985);
+      }
+      .card::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        background: radial-gradient(60% 40% at 50% 110%, rgba(201, 244, 125, 0.08), transparent 70%);
+        pointer-events: none;
+      }
+      .logo {
+        width: 340px;
+        max-width: 72%;
+        height: auto;
+        opacity: 0;
+        animation: in 0.55s ease-out 0.06s forwards;
+        filter: drop-shadow(0 10px 30px rgba(0, 0, 0, 0.35));
+      }
+      .bar {
+        width: 190px;
+        height: 3px;
+        overflow: hidden;
+        border-radius: 99px;
+        background: #243024;
+      }
+      .bar i {
+        display: block;
+        width: 42%;
+        height: 100%;
+        border-radius: 99px;
+        background: #c9f47d;
+        animation: slide 1.25s cubic-bezier(0.65, 0, 0.35, 1) infinite;
+      }
+      .caption {
+        margin: 0;
+        font-size: 10px;
+        letter-spacing: 0.24em;
+        text-transform: uppercase;
+        color: #7e8b7a;
+      }
+      @keyframes slide {
+        0% { transform: translateX(-115%); }
+        100% { transform: translateX(275%); }
+      }
+      @keyframes in {
+        to { opacity: 1; }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <img class="logo" src="assets/atelier-primary.png" alt="ATELIER" draggable="false" />
+      <div class="bar"><i></i></div>
+      <p class="caption">Iniciando suite de emisión</p>
+    </div>
+  </body>
+</html>

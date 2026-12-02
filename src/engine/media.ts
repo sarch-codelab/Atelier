@@ -34,7 +34,22 @@ export function buildRtmpUrl(url: string, key: string): string {
   const trimmed = url.trim().replace(/\/+$/, '');
   const cleanKey = key.trim();
   if (!cleanKey) return trimmed;
+  const scheme = (trimmed.match(/^([a-z0-9+.-]+):/i) || [])[1]?.toLowerCase() || '';
+  // SRT y UDP llevan la identificación dentro de la URL (streamid), no como
+  // segmento de ruta: agregar la clave la corrompe.
+  if (scheme === 'srt' || scheme === 'udp') return trimmed;
+  // Si la URL trae query (p. ej. token), la clave va antes de la query.
+  const qIndex = trimmed.indexOf('?');
+  if (qIndex >= 0) {
+    return `${trimmed.slice(0, qIndex)}/${cleanKey}${trimmed.slice(qIndex)}`;
+  }
   return `${trimmed}/${cleanKey}`;
+}
+
+/** Espera de reintento de transmisión (ms), con backoff exponencial y tope. */
+export function streamRetryDelay(attempt: number): number {
+  const n = Number.isFinite(attempt) && attempt > 0 ? attempt : 1;
+  return Math.min(3000 * 2 ** (n - 1), 30000);
 }
 
 export function clock(ms: number): string {

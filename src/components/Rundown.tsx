@@ -1,7 +1,25 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { addRundownItem, removeRundownItem, updateRundownItem } from '../state/store';
 import { useStore } from '../state/useStore';
-import { resetRundown, skipRundownItem, startRundown, stopRundown } from '../state/rundown';
+import {
+  cancelScheduledRundown,
+  resetRundown,
+  scheduleRundown,
+  skipRundownItem,
+  startRundown,
+  stopRundown,
+} from '../state/rundown';
+
+/** «a las 20:00 · en 1:23:45», sin inventar nada si ya pasó. */
+function untilLabel(at: number): string {
+  const diff = Math.max(0, at - Date.now());
+  const hours = Math.floor(diff / 3_600_000);
+  const minutes = Math.floor((diff % 3_600_000) / 60_000);
+  const seconds = Math.floor((diff % 60_000) / 1000);
+  const when = new Date(at).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' });
+  const rest = `${hours > 0 ? `${hours}:` : ''}${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+  return `a las ${when} · en ${rest}`;
+}
 
 function formatSeconds(seconds: number): string {
   const total = Math.max(0, Math.floor(seconds));
@@ -15,6 +33,14 @@ export function Rundown() {
   const [title, setTitle] = useState('');
   const [sceneId, setSceneId] = useState(state.scenes[0]?.id || '');
   const [duration, setDuration] = useState(60);
+  const [at, setAt] = useState('20:00');
+  const [, setTick] = useState(0);
+
+  useEffect(() => {
+    if (!state.rundownStartAt) return;
+    const timer = window.setInterval(() => setTick((value) => value + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [state.rundownStartAt]);
 
   const add = () => {
     if (!sceneId) return;
@@ -97,6 +123,41 @@ export function Rundown() {
         })}
       </div>
 
+      {state.rundownStartAt && (
+        <p className="mix-note">
+          <strong>PROGRAMADA</strong>
+          <span>{untilLabel(state.rundownStartAt)}</span>
+          <button type="button" className="link-btn" onClick={cancelScheduledRundown}>
+            Cancelar
+          </button>
+        </p>
+      )}
+
+      <div className="rundown-form">
+        <span className="micro-label">Arranque automático a una hora</span>
+        <div className="inline">
+          <input
+            type="time"
+            value={at}
+            aria-label="Hora de inicio de la parrilla"
+            onChange={(event) => setAt(event.target.value)}
+          />
+          <button
+            className="btn btn-small"
+            disabled={!state.rundown.length}
+            onClick={() => {
+              const [hours, minutes] = at.split(':').map(Number);
+              if (Number.isFinite(hours) && Number.isFinite(minutes)) scheduleRundown(hours, minutes);
+            }}
+          >
+            Programar inicio
+          </button>
+        </div>
+        <p className="hint">
+          Si la hora ya pasó se programa para mañana. Arrancar la parrilla a mano cancela la programación.
+        </p>
+      </div>
+
       <div className="row-actions">
         {state.rundownRunning ? (
           <button className="btn btn-small btn-danger" onClick={stopRundown}>
@@ -112,6 +173,9 @@ export function Rundown() {
         </button>
         <button className="btn btn-small" onClick={resetRundown} disabled={!state.rundown.length}>
           Reiniciar
+        </button>
+        <button className="btn btn-small" onClick={cancelScheduledRundown} disabled={!state.rundownStartAt}>
+          Cancelar programación
         </button>
       </div>
       <p className="hint">

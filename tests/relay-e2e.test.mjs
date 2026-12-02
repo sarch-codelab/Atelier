@@ -210,7 +210,8 @@ test('sin relay, el servicio sigue generando QR de LAN', async () => {
     assert.equal(started.ok, true);
     const pairing = lanOnly.createPairing({ label: 'mesa de control' });
     // Sin relay, el QR vuelve a la LAN: un ws:// hacia una IP de red local.
-    assert.match(service.info().signalUrl, /^ws:\/\/(\d{1,3}\.){3}\d{1,3}:\d+\/signal$/);
+    // Se mira el servicio sin relay, no el compartido (que sí está conectado).
+    assert.match(lanOnly.info().signalUrl, /^ws:\/\/(\d{1,3}\.){3}\d{1,3}:\d+\/signal$/);
     assert.equal(pairing.localUrls.length > 0, true);
   } finally {
     await lanOnly.stop();

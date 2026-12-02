@@ -3,6 +3,7 @@ import { addLog, getState, setActiveScene, setAdRuntime, setPreviewScene, subscr
 import { phoneBridge } from '../phone/bridge';
 import { describeStream } from '../phone/retry';
 import { buildRtmpUrl, fileStamp, mediaUrl, pickRecorderFormat, type RecorderFormat } from './media';
+import { StreamRetryController } from './stream-retry';
 import { clipsFloat, peakOfBytes } from './metering';
 
 /** Fuente de Atelier Field sin teléfono vinculado: no se crea decodificador. */
@@ -26,6 +27,15 @@ interface Handle {
   index?: number;
   files?: string[];
   destroy: () => void;
+}
+
+/** Color hexadecimal a componentes 0–255, para la clave de croma. */
+function hexToRgb(hex: string): { r: number; g: number; b: number } {
+  const clean = String(hex || '').replace('#', '');
+  const full = clean.length === 3 ? clean.split('').map((part) => part + part).join('') : clean.padEnd(6, '0').slice(0, 6);
+  const value = Number.parseInt(full, 16);
+  if (!Number.isFinite(value)) return { r: 0, g: 255, b: 0 };
+  return { r: (value >> 16) & 255, g: (value >> 8) & 255, b: value & 255 };
 }
 
 function sourceKey(source: Source): string {
@@ -79,6 +89,12 @@ class StudioEngine {
   private failed = new Map<string, number>();
   private meters = new Map<string, number>();
   /**
+   * Pico retenido por canal. El medidor se lee cada cuadro, pero el panel lo
+   * dibuja cada 110 ms: sin retención, un pico breve podía caer entre dos
+   * dibujos y no verse nunca. Sube al instante y baja despacio.
+   */
+  private peaks = new Map<string, number>();
+  /**
    * Saturación **real del master**: se enciende cuando una muestra entregada
    * tiene magnitud exactamente 1.0 (o más). No se apaga sola: un pico de 2 ms
    * no se ve mirando el medidor, así que queda enganchado hasta que el operador
@@ -113,6 +129,13 @@ class StudioEngine {
   /** Marca la ultima vez que una fuente visual del programa tuvo imagen. */
   private lastSignalAt = 0;
   private snapshot: HTMLCanvasElement | null = null;
+  /**
+   * Cuadros ya recortados con clave de color, por fuente. Se guardan 33 ms: el
+   * programa, la previa y el multivista dibujan el mismo instante, y recalcular
+   * la clave tres veces por cuadro sería tirar CPU a la basura.
+   */
+  private keyCache = new Map<string, { canvas: HTMLCanvasElement; at: number; signature: string }>();
+
   private transition: { start: number; duration: number; type: TransitionType } | null = null;
   private raf = 0;
   private lastFrameTime = 0;
@@ -131,9 +154,7 @@ class StudioEngine {
   private streamMonitor: number | undefined;
   private streamBytes = 0;
   private streamKbpsValue = 0;
-  private streamWanted = false;
-  private streamRetry = 0;
-  private streamRetryTimer: number | undefined;
+  private retry = new StreamRetryController((cb, d) => window.setTimeout(cb, d), (h) => window.clearTimeout(h));
   private encoderExitBound = false;
 
   /* tanda publicitaria automatica */
@@ -180,7 +201,7 @@ class StudioEngine {
     this.stopAdTicker();
     this.stopNormalizer();
     this.stopStreamMonitor();
-    window.clearTimeout(this.streamRetryTimer);
+    this.retry.cancel();
     this.adPlaying = false;
     this.adSwitching = false;
     this.pausedProgram = null;
@@ -259,8 +280,7 @@ class StudioEngine {
     const gain = this.audio.createGain();
     const analyser = this.audio.createAnalyser();
     analyser.fftSize = 256;
-    const target = handle.source.muted ? 0 : handle.source.volume;
-    gain.gain.value = target;
+    gain.gain.value = this.targetGain(handle.source);
     node.connect(gain);
     gain.connect(analyser);
     analyser.connect(this.master);
@@ -292,6 +312,36 @@ class StudioEngine {
     }
   }
 
+  /** Pico retenido del canal: engancha los picos entre dos dibujos del medidor. */
+  meterPeak(id: string): number {
+    return this.peaks.get(id) || 0;
+  }
+
+  /**
+   * ¿Hay algún canal en solo en la escena al aire?
+   *
+   * Cuenta solo el programa: un solo guardado en una escena que no está
+   * cargada no puede silenciar lo que se está emitiendo.
+   */
+  private soloActive(): boolean {
+    const st = getState();
+    const scene = st.scenes.find((item) => item.id === st.activeSceneId);
+    return !!scene && scene.sources.some((source) => source.solo);
+  }
+
+  /**
+   * Ganancia que le corresponde a una fuente: fader, silencio y solo.
+   *
+   * El solo no es un mute encubierto: mientras dura, decide qué llega al
+   * master, pero no escribe nada en el estado de los demás canales. Al
+   * sacarlo, cada canal vuelve a sonar como estaba.
+   */
+  private targetGain(source: Source): number {
+    if (source.muted) return 0;
+    if (!source.solo && this.soloActive()) return 0;
+    return source.volume;
+  }
+
   meter(id: string): number {
     return this.meters.get(id) || 0;
   }
@@ -314,7 +364,9 @@ class StudioEngine {
     for (const [id, handle] of this.handles) {
       if (!handle.analyser || !handle.buf) continue;
       handle.analyser.getByteTimeDomainData(handle.buf);
-      this.meters.set(id, peakOfBytes(handle.buf));
+      const level = peakOfBytes(handle.buf);
+      this.meters.set(id, level);
+      this.peaks.set(id, Math.max(level, (this.peaks.get(id) || 0) - 0.012));
     }
     if (this.masterAnalyser && this.masterBuf) {
       this.masterAnalyser.getByteTimeDomainData(this.masterBuf);
@@ -362,6 +414,8 @@ class StudioEngine {
     }
     this.handles.delete(id);
     this.meters.delete(id);
+    this.peaks.delete(id);
+    this.keyCache.delete(id);
     if (handle.source.kind === 'phone' && handle.source.phoneLinkId) {
       this.phoneLinkHints.set(handle.source.phoneLinkId, Date.now());
       this.syncPhoneAttached(handle.source.phoneLinkId);
@@ -425,7 +479,7 @@ class StudioEngine {
         continue;
       }
       handle.source = source;
-      const target = source.muted ? 0 : source.volume;
+      const target = this.targetGain(source);
       if (handle.gain && Math.abs(handle.gain.gain.value - target) > 0.004) {
         handle.gain.gain.value = target;
       }
@@ -439,6 +493,12 @@ class StudioEngine {
     if (this.monitor && this.audio) {
       const want = st.output.monitorAudio ? 1 : 0;
       if (Math.abs(this.monitor.gain.value - want) > 0.01) this.monitor.gain.value = want;
+    }
+    if (this.master) {
+      // Fader de salida. No se permite pasar de unidad: el master suma canales
+      // y amplificar ahí solo garantiza recorte.
+      const want = Math.max(0, Math.min(1, st.output.masterVolume ?? 1));
+      if (Math.abs(this.master.gain.value - want) > 0.004) this.master.gain.value = want;
     }
     if (this.limiter) applyLimiter(this.limiter, st.output.limiter);
   }
@@ -781,7 +841,11 @@ class StudioEngine {
     if (source.kind === 'phone' && (!handle || !drawable(element))) {
       this.drawPhonePlaceholder(ctx, source, dx, dy, dw, dh, handle?.error);
     } else if (drawable(element)) {
-      this.drawContained(ctx, element as HTMLVideoElement | HTMLImageElement, source.fit, dx, dy, dw, dh);
+      if (source.key && source.key.mode !== 'none') {
+        this.drawKeyed(ctx, element as HTMLVideoElement | HTMLImageElement, source, dx, dy, dw, dh);
+      } else {
+        this.drawContained(ctx, element as HTMLVideoElement | HTMLImageElement, source.fit, dx, dy, dw, dh);
+      }
     } else {
       this.drawPlaceholder(ctx, source, dx, dy, dw, dh, handle?.error);
     }
@@ -817,6 +881,120 @@ class StudioEngine {
     ctx.restore();
   }
 
+  /**
+   * Cuadro recortado por clave de color, listo para dibujar.
+   *
+   * Trabaja a resolución acotada (máx. 1280 px de ancho): la clave cuesta CPU
+   * por píxel y a 1080p se comería el margen que el motor necesita para
+   * decodificar. El resultado se escala al rectángulo de destino, así que la
+   * posición en el lienzo no cambia.
+   */
+  private keyedFrame(el: HTMLVideoElement | HTMLImageElement, source: Source): HTMLCanvasElement | null {
+    const key = source.key;
+    if (!key || key.mode === 'none') return null;
+    const sw = el instanceof HTMLVideoElement ? el.videoWidth : el.naturalWidth;
+    const sh = el instanceof HTMLVideoElement ? el.videoHeight : el.naturalHeight;
+    if (!sw || !sh) return null;
+
+    const signature = `${key.mode}|${key.color}|${key.tolerance}|${key.softness}|${sw}x${sh}`;
+    const now = performance.now();
+    const cached = this.keyCache.get(source.id);
+    if (cached && cached.signature === signature && now - cached.at < 33) return cached.canvas;
+
+    const scale = Math.min(1, 1280 / sw);
+    const kw = Math.max(2, Math.round(sw * scale));
+    const kh = Math.max(2, Math.round(sh * scale));
+    const canvas = cached?.canvas || document.createElement('canvas');
+    if (canvas.width !== kw) canvas.width = kw;
+    if (canvas.height !== kh) canvas.height = kh;
+    const kctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!kctx) return null;
+    kctx.clearRect(0, 0, kw, kh);
+    kctx.drawImage(el, 0, 0, kw, kh);
+
+    let frame: ImageData;
+    try {
+      frame = kctx.getImageData(0, 0, kw, kh);
+    } catch {
+      // Un origen sin permiso de lectura no se puede recortar: se deja tal cual.
+      return null;
+    }
+
+    const data = frame.data;
+    const tolerance = Math.max(0, Math.min(1, key.tolerance));
+    const softness = Math.max(0.001, Math.min(1, key.softness));
+    const target = hexToRgb(key.color);
+    const luma = key.mode === 'luma';
+    for (let i = 0; i < data.length; i += 4) {
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+      let distance: number;
+      if (luma) {
+        // Luminancia: se descarta el fondo oscuro (lo que está bajo el umbral).
+        distance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+      } else {
+        const dr = r - target.r;
+        const dg = g - target.g;
+        const db = b - target.b;
+        distance = Math.sqrt(dr * dr + dg * dg + db * db) / 441.67;
+      }
+      if (distance <= tolerance) data[i + 3] = 0;
+      else if (distance < tolerance + softness) {
+        data[i + 3] = Math.round(data[i + 3] * ((distance - tolerance) / softness));
+      }
+    }
+    kctx.putImageData(frame, 0, 0);
+
+    if (this.keyCache.size > 8) {
+      let oldestId = '';
+      let oldestAt = Infinity;
+      for (const [id, entry] of this.keyCache) {
+        if (entry.at < oldestAt) {
+          oldestAt = entry.at;
+          oldestId = id;
+        }
+      }
+      if (oldestId && oldestId !== source.id) this.keyCache.delete(oldestId);
+    }
+    this.keyCache.set(source.id, { canvas, at: now, signature });
+    return canvas;
+  }
+
+  /** Dibuja una fuente con clave de color aplicada, con el mismo ajuste que sin clave. */
+  private drawKeyed(
+    ctx: CanvasRenderingContext2D,
+    el: HTMLVideoElement | HTMLImageElement,
+    source: Source,
+    dx: number,
+    dy: number,
+    dw: number,
+    dh: number,
+  ) {
+    const frame = this.keyedFrame(el, source);
+    if (!frame) {
+      this.drawContained(ctx, el, source.fit, dx, dy, dw, dh);
+      return;
+    }
+    const kw = frame.width;
+    const kh = frame.height;
+    if (source.fit === 'stretch') {
+      ctx.drawImage(frame, dx, dy, dw, dh);
+      return;
+    }
+    const scale = source.fit === 'cover' ? Math.max(dw / kw, dh / kh) : Math.min(dw / kw, dh / kh);
+    const w2 = kw * scale;
+    const h2 = kh * scale;
+    const x2 = dx + (dw - w2) / 2;
+    const y2 = dy + (dh - h2) / 2;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(dx, dy, dw, dh);
+    ctx.clip();
+    ctx.drawImage(frame, x2, y2, w2, h2);
+    ctx.restore();
+  }
+
   private drawPlaceholder(
     ctx: CanvasRenderingContext2D,
     source: Source,
@@ -835,7 +1013,7 @@ class StudioEngine {
     ctx.strokeRect(dx + 1, dy + 1, dw - 2, dh - 2);
     ctx.restore();
     const size = Math.max(11, Math.min(22, dh * 0.09));
-    ctx.fillStyle = error ? '#ff8b8b' : '#9fb0c3';
+    ctx.fillStyle = error ? '#ff8b8b' : '#a7b2a4';
     ctx.font = `600 ${size}px Inter, Segoe UI, Arial, sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
@@ -881,9 +1059,9 @@ class StudioEngine {
     ctx.font = `600 ${size}px Inter, Segoe UI, Arial, sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillStyle = error ? '#ff8b8b' : '#9fb0c3';
+    ctx.fillStyle = error ? '#ff8b8b' : '#a7b2a4';
     ctx.fillText(`${source.name} · Atelier Field`, dx + dw / 2, dy + dh / 2 - size * 0.75, dw * 0.9);
-    ctx.fillStyle = '#6f8298';
+    ctx.fillStyle = '#849182';
     ctx.font = `500 ${Math.max(10, size * 0.72)}px Inter, Segoe UI, Arial, sans-serif`;
     ctx.fillText(detail.toUpperCase(), dx + dw / 2, dy + dh / 2 + size * 0.7, dw * 0.9);
   }
@@ -1002,7 +1180,7 @@ class StudioEngine {
 
   /** Dibuja una escena en otro lienzo (previsualizacion, multivista). */
   drawSceneTo(ctx: CanvasRenderingContext2D, sceneId: string, w: number, h: number) {
-    ctx.fillStyle = '#05070a';
+    ctx.fillStyle = '#0a0d0a';
     ctx.fillRect(0, 0, w, h);
     const st = getState();
     const scene = st.scenes.find((item) => item.id === sceneId);
@@ -1021,7 +1199,7 @@ class StudioEngine {
 
   /** Dibuja una fuente sobre el lienzo de salida, escalada a la miniatura. */
   drawSourceTo(ctx: CanvasRenderingContext2D, source: Source, w: number, h: number) {
-    ctx.fillStyle = '#05070a';
+    ctx.fillStyle = '#0a0d0a';
     ctx.fillRect(0, 0, w, h);
     const st = getState();
     this.drawScaled(ctx, w, h, () => {
@@ -1320,7 +1498,7 @@ class StudioEngine {
     if (video && drawable(video)) {
       this.drawContained(ctx, video, 'cover', 0, 0, w, h);
     } else {
-      ctx.fillStyle = '#05070a';
+      ctx.fillStyle = '#0a0d0a';
       ctx.fillRect(0, 0, w, h);
     }
     if (!st.ads.showBug) return;
@@ -1350,13 +1528,11 @@ class StudioEngine {
   }
 
   isStreamRetrying(): boolean {
-    return this.streamWanted && !this.streaming;
+    return this.retry.wanted && !this.streaming;
   }
 
   cancelStreamRetry() {
-    this.streamWanted = false;
-    window.clearTimeout(this.streamRetryTimer);
-    this.streamRetry = 0;
+    this.retry.cancel();
   }
 
   private hasSignal(source: Source): boolean {
@@ -1370,16 +1546,16 @@ class StudioEngine {
   /** Cartel de respaldo cuando ninguna fuente visual del programa tiene imagen. */
   private drawSlate(ctx: CanvasRenderingContext2D, w: number, h: number, sceneName: string) {
     ctx.save();
-    ctx.fillStyle = '#05070a';
+    ctx.fillStyle = '#0a0d0a';
     ctx.fillRect(0, 0, w, h);
     ctx.fillStyle = '#c8102e';
     ctx.fillRect(0, h * 0.2, w, Math.max(6, Math.round(h * 0.012)));
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillStyle = '#e7edf5';
+    ctx.fillStyle = '#edf2e9';
     ctx.font = `800 ${Math.round(h * 0.085)}px Inter, Segoe UI, Arial, sans-serif`;
     ctx.fillText('SIN SEÑAL', w / 2, h * 0.46);
-    ctx.fillStyle = '#8aa0b8';
+    ctx.fillStyle = '#a7b2a4';
     ctx.font = `500 ${Math.round(h * 0.028)}px Inter, Segoe UI, Arial, sans-serif`;
     ctx.fillText(sceneName.toUpperCase(), w / 2, h * 0.56);
     ctx.font = `500 ${Math.round(h * 0.022)}px Inter, Segoe UI, Arial, sans-serif`;
@@ -1387,7 +1563,7 @@ class StudioEngine {
     const now = new Date();
     const pad = (value: number) => String(value).padStart(2, '0');
     ctx.textAlign = 'right';
-    ctx.fillStyle = '#5f7186';
+    ctx.fillStyle = '#6e7d6a';
     ctx.fillText(
       `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`,
       w - w * 0.03,
@@ -1488,21 +1664,17 @@ class StudioEngine {
   }
 
   private scheduleStreamRetry() {
-    window.clearTimeout(this.streamRetryTimer);
-    if (!this.streamWanted) return;
-    if (this.streamRetry >= 3) {
-      this.streamWanted = false;
+    const outcome = this.retry.onLost(
+      () => this.streaming,
+      () => void this.startStreaming(true),
+    );
+    if (outcome.exhausted) {
       addLog('error', 'No se pudo reconectar la transmisión después de 3 intentos');
       this.asrun('TRANSMISION', 'reconexión agotada');
       return;
     }
-    this.streamRetry += 1;
-    const delay = 3000 * this.streamRetry;
-    addLog('warn', `Reintentando transmisión en ${delay / 1000}s (intento ${this.streamRetry}/3)`);
-    this.streamRetryTimer = window.setTimeout(() => {
-      if (!this.streamWanted || this.streaming) return;
-      void this.startStreaming(true);
-    }, delay);
+    if (!outcome.retry) return;
+    addLog('warn', `Reintentando transmisión en ${outcome.delay / 1000}s (intento ${this.retry.attempt}/3)`);
   }
 
   private startStreamMonitor() {
@@ -1574,10 +1746,11 @@ class StudioEngine {
   }
 
   private makeRecorder(stream: MediaStream, format: RecorderFormat, bitrateKbps: number): MediaRecorder {
-    const options: MediaRecorderOptions = {
+    const options: any = {
       mimeType: format.mime,
       videoBitsPerSecond: Math.max(300, bitrateKbps) * 1000,
       audioBitsPerSecond: 160000,
+      videoKeyframeIntervalDuration: 2000,
     };
     try {
       return new MediaRecorder(stream, options);
@@ -1700,24 +1873,21 @@ class StudioEngine {
 
     async startStreaming(reconnect = false): Promise<{ ok: boolean; error?: string }> {
     if (this.streaming) return { ok: false, error: 'Ya se está transmitiendo' };
-    if (!reconnect) {
-      this.streamWanted = true;
-      this.streamRetry = 0;
-    }
+    if (!reconnect) this.retry.start();
 
     const st = getState();
     if (!st.stream.url.trim()) {
-      this.streamWanted = false;
-      return { ok: false, error: 'Configura la URL RTMP en Ajustes' };
+      this.retry.cancel();
+      return { ok: false, error: 'Configurá el destino RTMP o SRT en Ajustes' };
     }
     const probe = await window.atelier.encoder.probe();
     if (!probe.available) {
-      this.streamWanted = false;
+      this.retry.cancel();
       return { ok: false, error: 'Se requiere ffmpeg para transmitir. Revisa Ajustes → Diagnóstico.' };
     }
     this.ensureAudio();
     if (!this.dest) {
-      this.streamWanted = false;
+      this.retry.cancel();
       return { ok: false, error: 'El motor de audio no está disponible' };
     }
     const format = pickRecorderFormat(true);
@@ -1734,14 +1904,14 @@ class StudioEngine {
     });
     if (!started.ok) {
       if (reconnect) this.scheduleStreamRetry();
-      else this.streamWanted = false;
+      else this.retry.cancel();
       return { ok: false, error: started.error || 'ffmpeg no pudo iniciar' };
     }
 
     const stream = this.buildOutputStream();
     if (!stream || !stream.getVideoTracks().length) {
       await window.atelier.encoder.stop('stream');
-      this.streamWanted = false;
+      this.retry.cancel();
       return { ok: false, error: 'No se pudo capturar la salida de video' };
     }
 
@@ -1759,7 +1929,7 @@ class StudioEngine {
     this.streaming = true;
     this.streamStartedAt = Date.now();
     this.lastError = null;
-    this.streamRetry = 0;
+    this.retry.onSuccess();
     this.startStreamMonitor();
     addLog('ok', `Transmitiendo a ${rtmpUrl.replace(/\/[^/]+$/, '/•••')} (${format.codec.toUpperCase()})`);
     this.asrun('TRANSMISION', `inicio · ${rtmpUrl.replace(/\/[^/]+$/, '/•••')}`);
@@ -1767,9 +1937,7 @@ class StudioEngine {
   }
 
   async stopStreaming(): Promise<{ ok: boolean; error?: string }> {
-    this.streamWanted = false;
-    window.clearTimeout(this.streamRetryTimer);
-    this.streamRetry = 0;
+    this.retry.cancel();
     const recorder = this.streamer;
     if (!recorder) return { ok: false, error: 'No se está transmitiendo' };
     await new Promise<void>((resolve) => {

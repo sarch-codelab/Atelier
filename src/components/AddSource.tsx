@@ -5,18 +5,18 @@ import type { DesktopSource, EncoderProbe, PhoneInfo, PhonePairing, ScanResult, 
 
 type Kinds = SourceKind | 'folder';
 
-const KINDS: { kind: Kinds; label: string; hint: string }[] = [
-  { kind: 'camera', label: 'Cámara', hint: 'Webcam, capturadora USB o HDMI' },
-  { kind: 'display', label: 'Pantalla / ventana', hint: 'Captura del escritorio' },
-  { kind: 'folder', label: 'Carpeta completa', hint: 'Importa todos los videos de una carpeta' },
-  { kind: 'media', label: 'Archivo de video', hint: 'MP4, MKV, MOV, WEBM' },
-  { kind: 'audio', label: 'Archivo de audio', hint: 'MP3, WAV, AAC' },
-  { kind: 'image', label: 'Imagen', hint: 'PNG, JPG, GIF, WEBP' },
-  { kind: 'text', label: 'Texto / cintillo', hint: 'Titulares y lower thirds' },
-  { kind: 'color', label: 'Color sólido', hint: 'Fondos y cortinas' },
-  { kind: 'mjpeg', label: 'Secuencia IP (MJPEG)', hint: 'Cámaras IP por HTTP' },
-  { kind: 'stream', label: 'Señal profesional', hint: 'RTSP, SRT, RTMP, HLS, NDI o SDI' },
-  { kind: 'phone', label: 'Atelier Field', hint: 'Cámara y micrófono desde un teléfono por WebRTC' },
+const KINDS: { kind: Kinds; label: string; hint: string; icon: string }[] = [
+  { kind: 'camera', label: 'Cámara', hint: 'Webcam, capturadora USB o HDMI', icon: '◉' },
+  { kind: 'display', label: 'Pantalla / ventana', hint: 'Captura del escritorio', icon: '▣' },
+  { kind: 'folder', label: 'Carpeta completa', hint: 'Importa todos los videos de una carpeta', icon: '▦' },
+  { kind: 'media', label: 'Archivo de video', hint: 'MP4, MKV, MOV, WEBM', icon: '▶' },
+  { kind: 'audio', label: 'Archivo de audio', hint: 'MP3, WAV, AAC', icon: '♪' },
+  { kind: 'image', label: 'Imagen', hint: 'PNG, JPG, GIF, WEBP', icon: '▤' },
+  { kind: 'text', label: 'Texto / cintillo', hint: 'Titulares y lower thirds', icon: 'T' },
+  { kind: 'color', label: 'Color sólido', hint: 'Fondos y cortinas', icon: '■' },
+  { kind: 'mjpeg', label: 'Secuencia IP (MJPEG)', hint: 'Cámaras IP por HTTP', icon: '≈' },
+  { kind: 'stream', label: 'Señal profesional', hint: 'RTSP, SRT, RTMP, HLS, NDI o SDI', icon: '⇄' },
+  { kind: 'phone', label: 'Atelier Field', hint: 'Cámara y micrófono desde un teléfono por WebRTC', icon: '☎' },
 ];
 
 const baseName = (path: string) => path.split(/[\\/]/).pop() || path;
@@ -113,7 +113,7 @@ export function AddSourceModal({ onClose }: { onClose: () => void }) {
   const choose = async (selected: Kinds) => {
     setKind(selected);
     if (selected === 'text') finish(createSource('text'));
-    if (selected === 'color') finish(createSource('color', { color: '#0b1622' }));
+    if (selected === 'color') finish(createSource('color', { color: '#111512' }));
     if (selected === 'media' || selected === 'image' || selected === 'audio') await pickFile(selected);
     if (selected === 'folder') await pickFolder();
   };
@@ -218,8 +218,13 @@ export function AddSourceModal({ onClose }: { onClose: () => void }) {
             <div className="kind-grid">
               {KINDS.map((item) => (
                 <button key={item.kind} className="kind-card" onClick={() => choose(item.kind)}>
-                  <strong>{item.label}</strong>
-                  <span>{item.hint}</span>
+                  <span className="kind-icon" aria-hidden="true">
+                    {item.icon}
+                  </span>
+                  <span className="kind-body">
+                    <strong>{item.label}</strong>
+                    <span>{item.hint}</span>
+                  </span>
                 </button>
               ))}
             </div>

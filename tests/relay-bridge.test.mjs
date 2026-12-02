@@ -245,6 +245,18 @@ test('un origen ajeno es rechazado por el relay', async () => {
   assert.match(String(error?.message || error), /403|Forbidden|unexpected/i);
 });
 
+test('cambiar la cuenta no reinicia el servidor ni pierde los vínculos', async () => {
+  await waitFor(() => signaling.bridgeStatus().connected);
+  const before = signaling.status().links.length;
+  const status = signaling.setAccount({ accountId: 'cuenta-1', accountToken: 'token-1' });
+  // El puerto sigue abierto y los teléfonos recordados siguen ahí: lo único
+  // que cambia es el registro del túnel, que reconecta con la cuenta nueva.
+  assert.equal(signaling.running, true);
+  assert.equal(status.enabled, true);
+  assert.equal(signaling.status().links.length, before);
+  assert.equal(await waitFor(() => signaling.bridgeStatus().connected, 6000), true);
+});
+
 test('matar el relay no tumba el servidor local', async () => {
   relay.child.kill('SIGTERM');
   await new Promise((resolve) => relay.child.once('exit', resolve));

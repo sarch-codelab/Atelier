@@ -192,7 +192,13 @@ export function validateClientMessage(raw) {
   if (type === 'hello') {
     const hasCode = typeof data.code === 'string' && normalizeCode(data.code).length > 0;
     const hasResume = typeof data.resume === 'string' && data.resume.trim().length > 0;
-    if (hasCode === hasResume) return invalid('protocol', 'hello requiere "code" o "resume", no ambos');
+    const hasAccount = typeof data.account === 'string' && data.account.trim().length > 0;
+    // Con cuenta (`account`) el relay ya autenticó el canal, así que el `hello`
+    // viaja sin código. Es el único caso sin code ni resume; el servidor lo
+    // acepta solo si el canal remoto trae la marca de esa cuenta.
+    if (hasCode === hasResume && !(hasAccount && !hasCode && !hasResume)) {
+      return invalid('protocol', 'hello requiere "code" o "resume", no ambos');
+    }
     // `room` viaja en el hello (y en el resume): es la sala que el QR escribe
     // en la PC. Sin esto, el teléfono entraba a la sala por defecto y la PC no
     // lo veía. Se acota y se sanea como cualquier dato del cliente; el servidor
@@ -204,6 +210,7 @@ export function validateClientMessage(raw) {
         type: 'hello',
         code: hasCode ? clampString(data.code, 64) : undefined,
         resume: hasResume ? clampString(data.resume, 200) : undefined,
+        account: hasAccount ? clampString(data.account, 64) : undefined,
         room: room || undefined,
         device: sanitizeDevice(data.device),
       },
@@ -943,6 +950,11 @@ export function defaultPhoneConfig(options = {}) {
     version: 1,
     enabled: false,
     /**
+     * Con la cuenta abierta, Field y el control remoto se abren solos al
+     * iniciar sesión y al arrancar ATELIER. Se puede apagar en Ajustes.
+     */
+    autoStart: true,
+    /**
      * URL pública del relay (`wss://host/relay`). Es el túnel que usan los
      * teléfonos que están fuera de la LAN. Con `relaySecret` configurado, la
      * PC abre la conexión saliente sola.
@@ -990,6 +1002,7 @@ export function resolvePhoneConfig(stored) {
   return {
     version: 1,
     enabled: stored.enabled === true,
+    autoStart: stored.autoStart !== false,
     publicSignalUrl: normalizePublicSignalUrl(stored.publicSignalUrl),
     appUrl: normalizeAppUrl(stored.appUrl) || defaults.appUrl,
     port:

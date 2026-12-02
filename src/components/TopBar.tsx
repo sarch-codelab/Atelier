@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import mark from '../assets/atelier-mark.png';
 import { engine } from '../engine/engine';
 import { clock } from '../engine/media';
 import { useStore } from '../state/useStore';
@@ -37,7 +38,7 @@ export function TopBar({ onSettings, onBroadcast }: { onSettings: () => void; on
   return (
     <header className="topbar">
       <div className="brand">
-        <div className="brand-mark">A</div>
+        <img className="brand-logo" src={mark} alt="" draggable={false} />
         <div className="brand-text">
           <strong>ATELIER</strong>
           <span>Suite de emisión</span>
@@ -70,10 +71,16 @@ export function TopBar({ onSettings, onBroadcast }: { onSettings: () => void; on
           <span className="dot" />
           {engine.streaming ? 'EN EL AIRE' : 'FUERA DEL AIRE'}
         </button>
-        <div className="timecode">
-          <span>REC</span> {clock(engine.recordElapsed())}
-          <em>|</em>
-          <span>LIVE</span> {clock(engine.streamElapsed())}
+        <div className="timecode" title="Tiempo de grabación y de transmisión">
+          <span className={`tc-item ${engine.recording ? 'is-rec' : ''}`}>
+            <span className="tc-label">REC</span>
+            <strong>{clock(engine.recordElapsed())}</strong>
+          </span>
+          <span className="tc-sep" />
+          <span className={`tc-item ${engine.streaming ? 'is-live' : ''}`}>
+            <span className="tc-label">LIVE</span>
+            <strong>{clock(engine.streamElapsed())}</strong>
+          </span>
         </div>
       </div>
 

@@ -15,6 +15,7 @@ import {
   updateSource,
 } from '../state/store';
 import { kindLabel } from '../state/store';
+import { openContextMenu } from './ContextMenu';
 
 const KIND_ICON: Record<string, string> = {
   camera: '◉',
@@ -42,7 +43,9 @@ export function ScenesPanel({ onAddSource }: { onAddSource: () => void }) {
   return (
     <div className="panel scenes-panel">
       <div className="panel-head">
-        <h2>Escenas</h2>
+        <h2>
+          Escenas <span className="head-count">{state.scenes.length}</span>
+        </h2>
         <div className="panel-head-actions">
           <button className="icon-btn" title="Nueva escena" onClick={() => addScene()}>
             +
@@ -71,7 +74,30 @@ export function ScenesPanel({ onAddSource }: { onAddSource: () => void }) {
           const isProgram = item.id === state.activeSceneId;
           const isPreview = state.studioMode && item.id === state.previewSceneId;
           return (
-            <div key={item.id} className={`scene-row ${isProgram ? 'is-pgm' : ''} ${isPreview ? 'is-pvw' : ''}`}>
+            <div
+              key={item.id}
+              className={`scene-row ${isProgram ? 'is-pgm' : ''} ${isPreview ? 'is-pvw' : ''}`}
+              data-ctx
+              onContextMenu={(event) =>
+                openContextMenu(
+                  event,
+                  [
+                    { label: 'Enviar al aire', shortcut: 'Corte', onSelect: () => engine.transitionTo(item.id, 'cut', 0) },
+                    {
+                      label: 'Enviar a previsualización',
+                      disabled: !state.studioMode,
+                      onSelect: () => setPreviewScene(item.id),
+                    },
+                    { separator: true },
+                    { label: 'Renombrar', onSelect: () => setRenaming(item.id) },
+                    { label: 'Duplicar escena', onSelect: () => duplicateScene(item.id) },
+                    { separator: true },
+                    { label: 'Eliminar escena', danger: true, onSelect: () => removeScene(item.id) },
+                  ],
+                  item.name,
+                )
+              }
+            >
               <button className="scene-main" onClick={() => pickScene(item.id)} title="Enviar a previsualización">
                 <span className="scene-index">{index + 1}</span>
                 {renaming === item.id ? (
@@ -115,7 +141,9 @@ export function ScenesPanel({ onAddSource }: { onAddSource: () => void }) {
       </div>
 
       <div className="panel-head sub-head">
-        <h2>Fuentes</h2>
+        <h2>
+          Fuentes <span className="head-count">{scene?.sources.length ?? 0}</span>
+        </h2>
         <button className="btn btn-small" onClick={onAddSource}>
           + Fuente
         </button>
@@ -130,7 +158,34 @@ export function ScenesPanel({ onAddSource }: { onAddSource: () => void }) {
               <div
                 key={source.id}
                 className={`source-row ${selected ? 'is-selected' : ''}`}
+                data-ctx
                 onClick={() => selectSource(source.id)}
+                onContextMenu={(event) =>
+                  openContextMenu(
+                    event,
+                    [
+                      {
+                        label: source.visible ? 'Ocultar en el aire' : 'Mostrar en el aire',
+                        onSelect: () => updateSource(scene.id, source.id, { visible: !source.visible }),
+                      },
+                      {
+                        label: source.muted ? 'Activar audio' : 'Silenciar audio',
+                        onSelect: () => updateSource(scene.id, source.id, { muted: !source.muted }),
+                      },
+                      {
+                        label: source.solo ? 'Quitar solo' : 'Escuchar solo este canal',
+                        onSelect: () => updateSource(scene.id, source.id, { solo: !source.solo }),
+                      },
+                      { separator: true },
+                      { label: 'Subir capa', onSelect: () => moveSource(scene.id, source.id, 1) },
+                      { label: 'Bajar capa', onSelect: () => moveSource(scene.id, source.id, -1) },
+                      { label: 'Duplicar fuente', onSelect: () => duplicateSource(scene.id, source.id) },
+                      { separator: true },
+                      { label: 'Eliminar fuente', danger: true, onSelect: () => removeSource(scene.id, source.id) },
+                    ],
+                    source.name,
+                  )
+                }
               >
                 <button
                   className={`mini-toggle ${source.visible ? 'on' : ''}`}

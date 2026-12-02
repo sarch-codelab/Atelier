@@ -11,6 +11,7 @@ import { StatusBar } from './components/StatusBar';
 import { SettingsModal } from './components/Settings';
 import { BroadcastModal } from './components/Broadcast';
 import { AddSourceModal } from './components/AddSource';
+import { ContextMenuHost } from './components/ContextMenu';
 
 export default function App() {
   const state = useStore();
@@ -202,6 +203,7 @@ export default function App() {
         />
       )}
       {addSourceOpen && <AddSourceModal onClose={() => setAddSourceOpen(false)} />}
+      <ContextMenuHost />
     </div>
   );
 }

@@ -11,14 +11,19 @@
 | --- | --- |
 | Proyecto de Supabase de **staging** (no producción) | Con OAuth Server habilitado y una *authorization path* |
 | Pantalla de consentimiento publicada en esa ruta | La pueden hacer mínima; tiene que llamar a `getAuthorizationDetails` / `approveAuthorization` |
-| Cliente **público nativo** registrado | `token_endpoint_auth_method: none`; redirect candidato `http://127.0.0.1:45871/callback` |
+| Cliente **público nativo** registrado | `token_endpoint_auth_method: none`; redirect `http://127.0.0.1:45871/callback`. Studio muestra el valor exacto en Ajustes → Proyecto |
 | Cliente **público web** registrado | Para Field; redirect exacto a su callback |
 | Un usuario de prueba **verificado** y otro **sin verificar** | Los dos con contraseña para poder entrar |
 | Un segundo usuario verificado (otra cuenta) | Para la prueba de aislamiento |
 
 **Lo que hay que mandarnos:** la URL del emisor (`iss`), los dos `client_id`,
-y confirmación de que el redirect candidato quedó registrado. Sin eso no
-podemos ejecutar nuestro lado.
+y confirmación de que el redirect quedó registrado. Sin eso no podemos ejecutar
+nuestro lado.
+
+En Studio esos datos **no se pasan por variables de entorno**: se cargan en
+**Ajustes → Proyecto → Acceso con InfiniHon** (emisor y `client_id` nativo) y
+quedan en la carpeta de datos de la app. La misma tarjeta muestra el redirect a
+registrar y lo copia, para que no haya que adivinarlo.
 
 ## 1. Cómo se registra un resultado
 
@@ -84,11 +89,31 @@ error y **no** hay sesión.
 
 ## B. Login nativo (Atelier Studio)
 
+### B0. Configuración desde Ajustes
+
+1. Abrir **Ajustes → Proyecto → Acceso con InfiniHon**.
+2. Pegar el emisor (`iss`) y el `client_id` nativo que mandó InfiniHon, y
+   guardar.
+3. Anotar el redirect que muestra la tarjeta.
+4. Cerrar y volver a abrir la app: la tarjeta tiene que seguir con los mismos
+   datos.
+5. Ir a **Ajustes → Proyecto → Cerrar sesión y bloquear** para volver a la
+   pantalla de acceso.
+
+**Esperado:** la tarjeta muestra el redirect exacto a registrar
+(`http://127.0.0.1:45871/callback`), el botón **Ingresar con InfiniHon**
+aparece en la pantalla de acceso con los dos datos cargados, la configuración
+sigue ahí después de reiniciar, y sin los dos datos (vaciando los campos) el
+acceso de prueba sigue funcionando. Si se cambia el `client_id`, la sesión
+abierta se cierra.
+
 ### B1. Flujo completo con puerto fijo
 
-1. Ejecutar el cliente de escritorio de staging.
-2. Iniciar sesión: se abre el **navegador del sistema** (no una ventana
-   embebida).
+1. Ejecutar el cliente de escritorio de staging, con el emisor y el `client_id`
+   ya cargados en Ajustes → Proyecto (ver B0).
+2. Estar en la pantalla de acceso (si la app ya entró con el modo prueba,
+   cerrar sesión desde Ajustes → Proyecto) e iniciar sesión: se abre el
+   **navegador del sistema** (no una ventana embebida).
 3. Autenticarse y consentir.
 4. El navegador vuelve a `127.0.0.1:45871`.
 
@@ -108,11 +133,13 @@ error y **no** hay sesión.
    `python -m http.server 45871` o un `nc -l 45871`).
 2. Iniciar el login.
 
-**Esperado:** la app **no** manda un redirect no registrado. Usa el
-**alternativo** (`45872`) si está registrado, o falla con un mensaje que dice
-qué puertos probó y por qué. Nunca queda colgada.
+**Esperado:** la app **no** manda un redirect no registrado: falla con un
+mensaje que dice qué puerto probó y por qué. Nunca queda colgada. Hoy Studio usa
+**solo 45871** (el cliente soporta alternativos, pero la app no los configura),
+así que el resultado esperado es ese error claro, no un reintento en otro puerto.
 
-**Cuando ejecuten esto, avisen qué puerto alternativo aceptó el proveedor.**
+**Si quieren probar un alternativo**, hay que registrarlo y agregarlo a la
+configuración del cliente; avisen qué puerto aceptó el proveedor.
 
 ### B3. Puerto dinámico (la pregunta de RFC 8252)
 
@@ -336,6 +363,7 @@ ejecutó queda como **pendiente**, no como pase.
 | A2 | `state` incorrecto (web) | que el cliente rechaza respuestas cruzadas | pendiente |
 | A3 | `code_verifier` incorrecto (web) | que el proveedor exige PKCE | pendiente |
 | A4 | Código reutilizado | que un código es de un solo uso | pendiente |
+| B0 | Configuración desde Ajustes | que emisor y `client_id` persisten y el redirect mostrado es el que se registra | pendiente |
 | B1 | Login nativo | **acepta `127.0.0.1:45871` exacto y `token_endpoint_auth_method: none`** | pendiente |
 | B2 | Puerto ocupado | que no se manda un redirect no registrado | pendiente |
 | B3 | Puerto dinámico | **si el proveedor cumple RFC 8252 §7.3** — decide el redirect definitivo | pendiente |
@@ -373,7 +401,8 @@ guion mide el proveedor, no integra el relay.
 - **El relay real**: `scripts/relay-server.mjs` todavía no monta
   `relay/account/*`. I1–I4 prueban la compuerta como pieza, no el servidor
   desplegado.
-- **El `.exe` portable**: no hay binario de Electron en el entorno de
-  desarrollo; lo probado es el `.asar`.
+- **El instalador en otra PC**: el `.exe` empaquetado sí se ejecutó con el smoke
+  (`ATELIER_SMOKE=1`) y el instalador de Inno Setup compila; faltan el asistente
+  de instalación en otro equipo y el login real desde ahí.
 - **La consulta real de correo**: E1–E5 miden al proveedor; la función que
   consulta `email_verified_at` hay que escribirla y probarla contra el relay.

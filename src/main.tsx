@@ -1,6 +1,7 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
+import { LoginGate } from './components/LoginGate';
 import { engine } from './engine/engine';
 import {
   addSource,
@@ -41,9 +42,15 @@ async function boot() {
   if (!container) throw new Error('Falta el contenedor #root');
   createRoot(container).render(
     <React.StrictMode>
-      <App />
+      <LoginGate>
+        <App />
+      </LoginGate>
     </React.StrictMode>,
   );
+  // Avisa al proceso principal que la UI ya está montada para cerrar el splash.
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => window.atelier?.app?.ready?.());
+  });
 }
 
 void boot();

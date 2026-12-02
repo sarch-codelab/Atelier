@@ -11,6 +11,26 @@ export type SourceKind =
   | 'playlist'
   | 'phone';
 
+/** Cuenta de InfiniHon: lo único que la interfaz necesita saber de la sesión. */
+export interface AccountProfile {
+  sub: string;
+  email: string;
+  name: string;
+}
+
+export interface AccountStatus {
+  /** Emisor y client_id nativo presentes: recién ahí se muestra el botón. */
+  configured: boolean;
+  /** Lo cargado en Ajustes (o por entorno, en desarrollo). */
+  issuer?: string;
+  clientId?: string;
+  /** Dirección exacta que hay que registrar en InfiniHon. */
+  redirectUri?: string;
+  signedIn: boolean;
+  profile: AccountProfile | null;
+  error?: string;
+}
+
 export type TransitionType = 'cut' | 'fade' | 'slide' | 'wipe';
 
 export interface LayerTransform {
@@ -23,6 +43,17 @@ export interface LayerTransform {
   rotation: number;
 }
 
+export interface ColorKey {
+  /** `none` no toca la imagen; croma quita un color; luma quita el fondo oscuro. */
+  mode: 'none' | 'chroma' | 'luma';
+  /** Color de fondo a quitar (solo croma). */
+  color: string;
+  /** Cuánto se parece al fondo para recortarlo (0..1). */
+  tolerance: number;
+  /** Transición del recorte (0..1): más suave, menos borde duro. */
+  softness: number;
+}
+
 export interface Source {
   id: string;
   name: string;
@@ -30,6 +61,13 @@ export interface Source {
   visible: boolean;
   muted: boolean;
   volume: number;
+  /**
+   * Escucha aislada: mientras haya un canal en solo en la escena al aire, los
+   * demás no llegan al master. No cambia el `muted` de nadie: es temporal.
+   */
+  solo: boolean;
+  /** Clave de color para superponer la fuente sobre otra capa. */
+  key?: ColorKey;
   transform: LayerTransform;
   fit: 'contain' | 'cover' | 'stretch';
   loop: boolean;
@@ -121,6 +159,8 @@ export interface OutputSettings {
   bitrateKbps: number;
   showMultiview: boolean;
   monitorAudio: boolean;
+  /** Fader de salida (0..1). 1 es unidad: por encima no se pasa. */
+  masterVolume: number;
   /** Limitador de picos en el master. */
   limiter: boolean;
   /** Nivelación automática de volumen entre programa y tanda. */
@@ -177,6 +217,8 @@ export interface AppState {
   rundownRunning: boolean;
   rundownIndex: number;
   rundownRemaining: number;
+  /** Hora (epoch) en la que arranca sola la parrilla, o null. */
+  rundownStartAt: number | null;
   ads: AdSettings;
   adRuntime: AdRuntime;
   phone: PhoneState;
@@ -224,6 +266,8 @@ export interface RemoteInfo {
   token: string | null;
   port: number | null;
   error?: string;
+  /** El túnel por cuenta está conectado: el teléfono puede entrar desde otra red. */
+  relay?: boolean;
 }
 
 export interface DesktopSource {

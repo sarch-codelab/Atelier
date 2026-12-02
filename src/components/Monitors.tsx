@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { engine } from '../engine/engine';
-import { getState, selectSource, updateTransform } from '../state/store';
+import { duplicateSource, getState, selectSource, updateSource, updateTransform } from '../state/store';
+import { openContextMenu } from './ContextMenu';
 import { useStore } from '../state/useStore';
 import type { TransitionType } from '../types';
 
@@ -28,7 +29,7 @@ function LiveTile({ sceneId, sourceId }: { sceneId?: string; sourceId?: string }
       const live = scene?.sources.find((item) => item.id === sourceId);
       if (live) engine.drawSourceTo(ctx, live, canvas.width, canvas.height);
       else {
-        ctx.fillStyle = '#05070a';
+        ctx.fillStyle = '#0a0d0a';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
       }
     };
@@ -47,6 +48,43 @@ export function Monitors({ onAddSource }: { onAddSource: () => void }) {
   const [transition, setTransition] = useState<TransitionType>('fade');
   const [duration, setDuration] = useState(400);
   const [editing, setEditing] = useState(true);
+  const [clean, setClean] = useState(false);
+
+  /*
+   * Salida limpia: el lienzo del programa a pantalla completa, sin paneles ni
+   * controles. Es lo que va a un monitor de confianza o a una segunda pantalla;
+   * no agrega una decodificación nueva, se limita a ocultar la interfaz.
+   */
+  useEffect(() => {
+    document.body.classList.toggle('is-clean-feed', clean);
+    return () => document.body.classList.remove('is-clean-feed');
+  }, [clean]);
+
+  useEffect(() => {
+    if (!clean) return;
+    const onFullscreen = () => {
+      if (!document.fullscreenElement) setClean(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setClean(false);
+    };
+    document.addEventListener('fullscreenchange', onFullscreen);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFullscreen);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [clean]);
+
+  const toggleClean = () => {
+    if (clean) {
+      if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+      setClean(false);
+      return;
+    }
+    setClean(true);
+    void document.documentElement.requestFullscreen().catch(() => {});
+  };
 
   useEffect(() => {
     if (programRef.current) engine.attach(programRef.current);
@@ -115,16 +153,50 @@ export function Monitors({ onAddSource }: { onAddSource: () => void }) {
 
   return (
     <div className="monitors">
+      {clean && (
+        <button type="button" className="clean-exit" onClick={toggleClean}>
+          Salir · Esc
+        </button>
+      )}
       <div className="monitor-grid">
         <section className="monitor monitor-program">
           <div className="monitor-head">
             <span className="badge badge-live">PROGRAMA · AL AIRE</span>
             <span className="monitor-meta">{scene?.name}</span>
             <span className="monitor-meta right">
-              {state.output.width}×{state.output.height} · {state.output.fps} fps · {state.output.bitrateKbps} kbps
+              <em>{state.output.width}×{state.output.height}</em>
+              <em>{state.output.fps} fps</em>
+              <em>{state.output.bitrateKbps} kbps</em>
             </span>
           </div>
-          <div className="canvas-wrap" ref={overlayRef}>
+          <div
+            className="canvas-wrap"
+            ref={overlayRef}
+            data-ctx={scene && selected ? '' : undefined}
+            onContextMenu={(event) => {
+              if (!scene || !selected) return;
+              openContextMenu(
+                event,
+                [
+                  {
+                    label: 'Pantalla completa',
+                    onSelect: () => updateTransform(scene.id, selected.id, { x: 0, y: 0, w: 1, h: 1, rotation: 0 }),
+                  },
+                  {
+                    label: 'Encuadrar 80%',
+                    onSelect: () => updateTransform(scene.id, selected.id, { x: 0.1, y: 0.1, w: 0.8, h: 0.8 }),
+                  },
+                  { separator: true },
+                  { label: 'Duplicar capa', onSelect: () => duplicateSource(scene.id, selected.id) },
+                  {
+                    label: selected.visible ? 'Ocultar capa' : 'Mostrar capa',
+                    onSelect: () => updateSource(scene.id, selected.id, { visible: !selected.visible }),
+                  },
+                ],
+                selected.name,
+              );
+            }}
+          >
             <canvas ref={programRef} className="canvas" width={state.output.width} height={state.output.height} />
             {editing && selected && scene && !state.adRuntime.active && (
               <div
@@ -150,6 +222,13 @@ export function Monitors({ onAddSource }: { onAddSource: () => void }) {
             >
               {editing ? 'Edición de capas: activa' : 'Editar capas'}
             </button>
+            <button
+              className="btn btn-small"
+              onClick={toggleClean}
+              title="Salida limpia a pantalla completa: solo el programa, sin interfaz"
+            >
+              {clean ? 'Salir de la salida' : 'Salida limpia'}
+            </button>
             <span className="hint">
               {state.adRuntime.active
                 ? 'Tanda publicitaria al aire: el lienzo muestra los anuncios'
@@ -169,11 +248,11 @@ export function Monitors({ onAddSource }: { onAddSource: () => void }) {
             <canvas ref={previewRef} className="canvas" width={previewWidth} height={previewHeight} />
           </div>
           <div className="transition-bar">
-            <button className="btn btn-cut" onClick={() => take('cut')} disabled={!state.studioMode}>
-              CORTE
+            <button className="btn btn-cut" onClick={() => take('cut')} disabled={!state.studioMode} title="Corte directo (tecla C)">
+              CORTE <kbd>C</kbd>
             </button>
-            <button className="btn btn-take" onClick={() => take(transition)} disabled={!state.studioMode}>
-              TRANSICIÓN
+            <button className="btn btn-take" onClick={() => take(transition)} disabled={!state.studioMode} title="Transición con fundido (tecla T)">
+              TRANSICIÓN <kbd>T</kbd>
             </button>
             <select
               className="select compact"

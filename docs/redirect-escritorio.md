@@ -9,6 +9,12 @@ que sea externo, nunca un `BrowserWindow` embebido). Después de autenticar, el
 proveedor tiene que devolver el control a la app de escritorio. Ese «volver» es
 la pieza que Field pidió investigar.
 
+El valor concreto **no es una suposición**: Studio muestra en **Ajustes →
+Proyecto → Acceso con InfiniHon** el redirect que va a usar
+(`http://127.0.0.1:45871/callback`), junto al emisor y el `client_id` nativo,
+que se cargan ahí y quedan en la carpeta de datos de la app. Ese es el valor que
+se registra en InfiniHon.
+
 ## Lo que dicen los estándares
 
 - **RFC 8252 §7.3** (loopback): el cliente abre un servidor en `127.0.0.1` y el
@@ -59,7 +65,7 @@ tengo acceso de red a ese dominio desde donde trabajo.
 | Ventaja | Compatible con la comparación exacta de Supabase; sin registrar un esquema en Windows; si el puerto está ocupado, se falla con un mensaje claro en vez de mandar un redirect no registrado. |
 | Problema | El puerto puede estar ocupado o bloqueado por un firewall corporativo. Y un proceso local malicioso podría escuchar ese puerto: en Windows, cualquier usuario puede abrirlo. Ese es el mismo riesgo que RFC 8252 acepta para loopback; lo mitiga PKCE (sin el `code_verifier`, el código interceptado no sirve) y el `state`. |
 | Qué falta | Probar en staging que el canje con `token_endpoint_auth_method: none` funciona con ese redirect exacto. **Nada más**: el código ya está escrito con puerto fijo. |
-| Mitigación | Registrar **dos** puertos fijos (por ejemplo 45871 y 45872) y que la app pruebe el primero y, si está ocupado, el segundo. Dos entradas, no 65 535. |
+| Mitigación | Registrar **dos** puertos fijos (por ejemplo 45871 y 45872) y que el cliente pruebe el primero y, si está ocupado, el segundo. Dos entradas, no 65 535. **Hoy Studio no configura alternativos**: usa 45871 y falla con el mensaje; el soporte existe en `oidc.mjs` (`redirectPorts`) pero no está expuesto en Ajustes. |
 
 ### C. Esquema de URI propio (`atelier://callback`)
 
@@ -99,7 +105,8 @@ tengo acceso de red a ese dominio desde donde trabajo.
   en RFC 8252 §8.1);
 - en Windows no hay Universal Links: es un handler más;
 - el código de la opción B **ya está implementado** y probado en local, con
-  falla explícita si el puerto está ocupado.
+  falla explícita si el puerto está ocupado, y Studio muestra en
+  Ajustes → Proyecto el redirect exacto que hay que registrar.
 
 **No afirmo** (falta staging):
 

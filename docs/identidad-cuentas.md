@@ -102,9 +102,9 @@ Ahora son pocas cosas, y son de configuración más que de desarrollo:
 | --- | --- | --- |
 | 1 | **Habilitar OAuth Server** en el proyecto (`Authentication → OAuth Server`), con una *authorization path* | Sin eso, `/oauth/authorize` responde error y no hay flujo. **No pude verificar si está habilitado**: el sandbox no alcanza ese dominio. |
 | 2 | **Pantalla de consentimiento** en esa ruta (usa `getAuthorizationDetails` / `approveAuthorization`) | Es la única pieza de frontend que les toca. Sin ella el flujo no completa. |
-| 3 | **Cliente público nativo** para Atelier Studio: `client_type: public`, `token_endpoint_auth_method: none`, y el redirect que salga de la prueba de [`redirect-escritorio.md`](redirect-escritorio.md). Hoy hay **dos** candidatos registrados (`http://127.0.0.1:45871/callback` y `:45872`) | El redirect no admite comodines e incluye el puerto. Cuál se usa se decide en staging, no acá. |
+| 3 | **Cliente público nativo** para Atelier Studio: `client_type: public`, `token_endpoint_auth_method: none`, y el redirect que salga de la prueba de [`redirect-escritorio.md`](redirect-escritorio.md). Hoy hay **dos** candidatos registrados (`http://127.0.0.1:45871/callback` y `:45872`) | El redirect no admite comodines e incluye el puerto. Cuál se usa se decide en staging, no acá; Studio muestra el que va a usar en Ajustes → Proyecto (`http://127.0.0.1:45871/callback`), para registrarlo tal cual. |
 | 4 | **Cliente público web** para Field: `public`, `none`, redirect exacto a la página de callback de Field | Mismo motivo. |
-| 5 | **Confirmar el emisor canónico** (`https://<ref>.supabase.co/auth/v1`) y que el discovery sea el de producción | Si más adelante ponen dominio propio, el `iss` cambia y hay que actualizarlo en ambos clientes. |
+| 5 | **Confirmar el emisor canónico** (`https://<ref>.supabase.co/auth/v1`) y que el discovery sea el de producción | Si más adelante ponen dominio propio, el `iss` cambia: en Studio se cambia desde Ajustes → Proyecto (sin recompilar) y en el relay hay que actualizarlo. |
 | 6 | **Demostrar que su verificación de correo falla cerrado del lado servidor** (ver §5.1). Es un **bloqueo de producción**, no una pregunta. | Hoy `email_verified` no significa nada y un registro sin verificar podría llegar a un Studio. |
 | 7 | **Revocación / cierre de sesión**: cuánto tarda en invalidarse un access token revocado | Define si el relay puede cachear la validación o debe consultar `userinfo`/sesión. |
 | 8 | **Confirmar compatibilidad del flujo nativo**: `token_endpoint_auth_method: none` y qué redirects loopback aceptan | Es lo que hay que probar en staging con un cliente real; hoy no lo puedo afirmar, y el puerto efímero **no** está confirmado. |
@@ -185,7 +185,8 @@ Por eso la decisión queda abierta hasta probar en staging. La comparación
 completa, con ventajas, riesgos y lo que falta de cada alternativa, está en
 [`redirect-escritorio.md`](redirect-escritorio.md). Lo implementado hoy usa
 **puerto fijo `45871`** con falla explícita si está ocupado; es una de las
-opciones, no la decisión final.
+opciones, no la decisión final. Ese valor, junto con el emisor y el
+`client_id`, se muestra en Ajustes → Proyecto para registrarlo sin adivinar.
 
 ## 7. Tres sesiones distintas (no una)
 
@@ -586,6 +587,7 @@ Todo probado **contra un proveedor de referencia local**, no contra InfiniHon.
 | Módulo | Qué hace | Pruebas |
 | --- | --- | --- |
 | `electron/account/oidc.mjs` | discovery, login PKCE con redirect fijo, `state`, `nonce`, canje, verificación del ID token contra el JWKS, refresh, puertos alternativos | 12 |
+| `electron/account/service.mjs` + `tests/account-config.test.mjs` | configuración del proveedor desde Ajustes (emisor y `client_id` en la carpeta de datos), validación, persistencia y cierre de la sesión al cambiar de cliente | 10 |
 | `relay/account/verify.mjs` | validación de tokens: firma, `iss`, `aud`, `exp`, `typ`; distinción ID/access | 9 |
 | `relay/account/ticket.mjs` | sesión de Atelier con `sessionId` rotado, tickets de un uso atados a sesión, **nonce obligatorio**, canje atómico (`peek`/`redeemIfMatch`), redacción de logs | 29 |
 | `relay/account/policy.mjs` | correo verificado consultado del lado del relay, **falla cerrado** en ocho situaciones | 9 |
@@ -596,7 +598,7 @@ Todo probado **contra un proveedor de referencia local**, no contra InfiniHon.
 | `tests/identity-isolation.test.mjs` | una identidad no elige cuenta, Studio ni sala; el endpoint provisional no se enciende solo | 9 |
 | `tests/package.test.mjs` | qué viaja en el `.exe`, que el relay no viaje, que el staging se ejecute, y el icono | 10 |
 
-Total: **139 pruebas** en cuentas y empaquetado, todas contra el código real (las de relay levantan el servidor).
+Total: **149 pruebas** en cuentas y empaquetado, todas contra el código real (las de relay levantan el servidor).
 
 ### 15.1 Qué corre dónde (y por qué importa)
 
@@ -606,6 +608,7 @@ su máquina, la comprobación está en el lugar equivocado.**
 | Módulo | Dónde corre | En el `.exe` | Qué decide |
 | --- | --- | --- | --- |
 | `electron/account/oidc.mjs` | PC del usuario | **sí** | cómo hablar con el proveedor: PKCE, redirect, validar el ID token |
+| `electron/account/service.mjs` | PC del usuario | **sí** | dónde se guardan emisor, `client_id` y sesión; cuándo habilitar el login |
 | `relay/account/verify.mjs` | VPS | no | si el token es válido y de qué tipo |
 | `relay/account/policy.mjs` | VPS | no | si la cuenta tiene el correo verificado |
 | `relay/account/ticket.mjs` | VPS | no | qué sesión existe y qué ticket se emite |
@@ -632,12 +635,40 @@ Antes solo se comprobaba la configuración. Ahora hay dos pruebas más:
    token con `nonce`, `verifyJwt` del access token. Resultado: `ok`, proceso
    con salida 0. `relay/` **no** estaba dentro del `.asar`.
 
-**Lo que sigue sin probarse:** el `.exe` portable real. En este entorno no hay
-binario de Electron (la descarga falla: el sandbox no alcanza GitHub releases) ni
-`wine`, así que `electron-builder --dir` no puede terminar. **El empaquetado no
-está comprobado** hasta que alguien corra `npm run pack` en Windows y abra el
-`.exe` resultante. El `.asar` demuestra el contenido y la resolución de rutas,
-no el instalador.
+**Lo que queda sin probarse:** el asistente de instalación ejecutado en otra PC.
+El `.exe` empaquetado por `electron-builder --dir` sí se ejecutó en Windows con
+`ATELIER_SMOKE=1` (ver §15.5) y el instalador se compila con Inno Setup. El
+`.asar` sigue siendo la prueba del contenido y de la resolución de rutas.
+
+### 15.1.2 La configuración del proveedor se carga desde la app
+
+Una PC instalada no hereda variables de entorno, así que el emisor y el
+`client_id` nativo se cargan en **Ajustes → Proyecto → Acceso con InfiniHon**:
+
+| Qué | Dónde queda |
+| --- | --- |
+| Emisor y `client_id` | `userData/atelier-account-config.json` (modo `0600`) |
+| Sesión (access token, refresh token, perfil) | `userData/atelier-account.json`, cifrada con el almacén del sistema (DPAPI en Windows) |
+
+Reglas que aplica `electron/account/service.mjs`:
+
+- **Lo guardado en la app manda.** `ATELIER_OIDC_ISSUER` / `ATELIER_OIDC_CLIENT_ID`
+  solo completan lo que falte: son el atajo de desarrollo, no el camino de la PC
+  instalada. `ATELIER_OIDC_REDIRECT_PORT` fija el puerto (45871 por defecto) y
+  cambia el redirect que hay que registrar;
+- se exigen los dos campos, el emisor tiene que ser una URL `https` (se acepta
+  `http` solo en loopback) y se guarda sin barra final;
+- **cambiar el emisor o el `client_id` cierra la sesión y borra sus tokens**: eran
+  de otro cliente;
+- vaciar los dos campos borra el archivo y vuelve al acceso de prueba;
+- la tarjeta muestra el redirect exacto a registrar
+  (`http://127.0.0.1:45871/callback`) y lo copia al portapapeles.
+
+Sin configuración, `account.status().configured` es `false`, el botón de
+InfiniHon no aparece y la pantalla de acceso sigue con el modo prueba.
+
+La sesión **no se renueva todavía**: `oidc.mjs` expone `refresh`, pero Studio aún
+no lo llama, así que un access token vencido no cierra la sesión local.
 
 ### 15.2 El ticket: vía principal y vía de compatibilidad
 
@@ -673,8 +704,9 @@ Verificado sobre el valor real, no sobre el código:
 - el `redirect_uri` del canje es **idéntico** al del `authorize`;
 - tiene la forma exacta que se registra (`http://127.0.0.1:<puerto>/callback`,
   sin barra final ni query);
-- si el puerto está ocupado, se usa el alternativo registrado; si ninguno está
-  libre, el error **dice cuáles se probaron**;
+- si el puerto está ocupado, el cliente puede usar un alternativo **registrado**
+  (Studio hoy no configura alternativos: usa 45871); si ninguno está libre, el
+  error **dice cuáles se probaron**;
 - el puerto se libera al terminar el login (un login posterior no falla por un
   servidor que quedó escuchando).
 
@@ -703,7 +735,7 @@ cliente.
 La compuerta ya está **montada en `scripts/relay-server.mjs`** detrás de la
 bandera `ATELIER_ACCOUNT_GATE`, apagada por defecto: ver
 [`compuerta-relay.md`](compuerta-relay.md). Eso mueve la línea, pero no la
-borra. Cuatro cosas siguen pendientes y ninguna prueba local las reemplaza:
+borra. Seis cosas siguen pendientes y ninguna prueba local las reemplaza:
 
 **InfiniHon real**
 1. No hay staging ni `client_id` definitivos ni redirect decidido.
@@ -721,7 +753,10 @@ borra. Cuatro cosas siguen pendientes y ninguna prueba local las reemplaza:
    bandera apagada **y** encendida (probado en las dos).
 
 **`.exe`**
-6. El portable real no se probó. Lo probado es el `.asar` y el login desde él.
+6. El `.exe` empaquetado se ejecutó con `ATELIER_SMOKE=1` (arranque, grabación,
+   tanda, puente fMP4, Field y control remoto en verde) y el instalador de Inno
+   Setup se compila; falta ejecutar el asistente en otra PC, la firma de código y
+   el login real.
 
 ### 15.6 Errores reales corregidos al escribir estas pruebas
 

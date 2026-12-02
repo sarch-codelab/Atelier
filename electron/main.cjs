@@ -9,6 +9,7 @@ const {
   desktopCapturer,
   Menu,
   shell,
+  safeStorage,
 } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -36,6 +37,19 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 let mainWindow = null;
+let splashWindow = null;
+let splashCreatedAt = 0;
+let splashShownAt = 0;
+let appReady = false;
+/*
+ * La pantalla de carga tiene que durar lo suficiente para verse. El logo entra
+ * con 0.55 s de animación y la barra necesita al menos una pasada completa.
+ * Antes el mínimo era 900 ms contados desde la creación de la ventana, así que
+ * en un arranque rápido se cerraba antes de terminar de aparecer: se veía un
+ * parpadeo. Ahora el mínimo cuenta desde que la ventana se muestra de verdad y
+ * el cierre tiene un fundido.
+ */
+const SPLASH_MIN_MS = 2400;
 let pendingDesktopId = null;
 
 const configPath = () => path.join(app.getPath('userData'), 'atelier-config.json');
@@ -317,7 +331,7 @@ ipcMain.handle('stream:start', async (_event, opts = {}) => {
   // Si ffmpeg no puede abrir la fuente, se avisa en vez de dejar un video mudo.
   await new Promise((resolve) => setTimeout(resolve, 600));
   if (proc.exitCode !== null) {
-    const detail = entry.stderr.join(' ').slice(-240);
+    const detail = redactStreamText(entry.stderr.join(' '), url).slice(-240);
     stopLiveInput(id);
     return { ok: false, error: detail || 'La señal no se pudo abrir' };
   }
@@ -343,6 +357,11 @@ ipcMain.handle('stream:count', async () => liveInputs.size);
 /* ------------------------------------------------------------------ */
 
 let remoteServer = null;
+/**
+ * Túnel del control remoto hacia el relay, para que el teléfono pueda prender
+ * la grabación desde otra red. Se abre con la cuenta y se cierra sin ella.
+ */
+let remoteBridge = null;
 let remoteToken = null;
 let remotePort = 0;
 let remoteState = {};
@@ -362,6 +381,8 @@ function remoteInfo() {
     url: remoteServer ? `http://${lanAddress()}:${remotePort}/?t=${remoteToken}` : null,
     token: remoteToken,
     port: remotePort || null,
+    // Si el túnel está conectado, el teléfono puede entrar **por cuenta**.
+    relay: remoteBridge ? remoteBridge.status().connected === true : false,
   };
 }
 
@@ -548,7 +569,7 @@ function handleRemoteRequest(req, res) {
   sendJson(res, 404, { ok: false, error: 'No encontrado' });
 }
 
-ipcMain.handle('remote:start', async () => {
+async function startRemoteServer() {
   if (remoteServer) return { ok: true, ...remoteInfo() };
   remoteToken = crypto.randomBytes(12).toString('hex');
   const server = http.createServer(handleRemoteRequest);
@@ -586,9 +607,61 @@ ipcMain.handle('remote:start', async () => {
     }
   });
   return { ok: true, ...remoteInfo() };
+}
+
+/**
+ * Abre (o vuelve a abrir) el túnel del control remoto hacia el relay.
+ *
+ * Solo con cuenta y con relay configurado: sin token no hay a quién
+ * autenticar, y el control local sigue funcionando por la LAN como siempre.
+ */
+async function syncRemoteBridge() {
+  const session = accountService ? accountService.relaySession() : { accountId: '', accessToken: '' };
+  const relayUrl = phoneService ? String(phoneService.config().relayUrl || '') : '';
+  if (!remoteServer || !session.accountId || !session.accessToken || !relayUrl) {
+    if (remoteBridge) {
+      remoteBridge.stop('sin cuenta o sin control remoto');
+      remoteBridge = null;
+    }
+    return;
+  }
+  if (remoteBridge) return;
+  try {
+    const { createRemoteBridge } = await import('./remote/bridge.mjs');
+    remoteBridge = createRemoteBridge({
+      url: relayUrl,
+      relayToken: phoneService?.identity?.token?.() || '',
+      identity: phoneService?.identity || null,
+      accountToken: session.accessToken,
+      accountId: session.accountId,
+      currentState: () => remoteState,
+      // El mismo camino que usa la página LAN: el renderer ejecuta los
+      // comandos, así no hay dos implementaciones que se despeguen.
+      onCommand: (cmd) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('remote:command', cmd);
+        }
+      },
+      logger: phoneLog,
+    });
+    remoteBridge.start();
+  } catch (err) {
+    remoteBridge = null;
+    phoneLog('warn', `Control remoto: no se pudo abrir el túnel (${String((err && err.message) || err)})`);
+  }
+}
+
+ipcMain.handle('remote:start', async () => {
+  const info = await startRemoteServer();
+  await syncRemoteBridge();
+  return info;
 });
 
 ipcMain.handle('remote:stop', async () => {
+  if (remoteBridge) {
+    remoteBridge.stop('control remoto detenido');
+    remoteBridge = null;
+  }
   if (remoteServer) {
     await new Promise((resolve) => remoteServer.close(() => resolve()));
   }
@@ -616,6 +689,8 @@ ipcMain.handle('recording:autoPath', async (_event, suggested) => {
   return target;
 });
 
+const { maskStreamUrl, redactStreamText, classifyStreamError } = require('./stream-errors.cjs');
+
 function buildEncoderArgs(opts) {
   const inputFormat = opts.inputFormat === 'matroska' ? 'matroska' : 'webm';
   const args = ['-hide_banner', '-loglevel', 'warning', '-y', '-f', inputFormat, '-i', 'pipe:0'];
@@ -626,7 +701,10 @@ function buildEncoderArgs(opts) {
   if (opts.target === 'stream') {
     if (copyVideo) args.push('-c:v', 'copy');
     else args.push(...videoEncodeArgs(encoder, opts.bitrateKbps));
-    args.push('-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-f', 'flv', opts.rtmpUrl);
+    // El muxer depende del destino: RTMP habla FLV; SRT/UDP viajan en MPEG-TS.
+    const targetUrl = String(opts.rtmpUrl || '');
+    const muxer = /^(srt|udp):\/\//i.test(targetUrl) ? 'mpegts' : 'flv';
+    args.push('-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-f', muxer, targetUrl);
     return args;
   }
 
@@ -647,25 +725,41 @@ function buildEncoderArgs(opts) {
   return args;
 }
 
-function startEncoder(opts, sender) {
+async function startEncoder(opts, sender) {
   const target = opts.target === 'stream' ? 'stream' : 'record';
   if (encoders.has(target)) return { ok: false, error: 'Esa salida de ffmpeg ya está activa' };
   const bin = ffmpegBin();
   const args = buildEncoderArgs({ ...opts, target });
+  const streamUrl = target === 'stream' ? String(opts.rtmpUrl || '') : '';
+  if (target === 'stream' && !/^(rtmps?|srt|udp):\/\//i.test(streamUrl.trim())) {
+    return { ok: false, error: 'La dirección debe empezar con rtmp://, rtmps://, srt:// o udp://' };
+  }
   let proc;
   try {
     proc = spawn(bin, args, { windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] });
   } catch (err) {
     return { ok: false, error: String(err) };
   }
-  const session = { proc, target, stderr: [], sender, stopping: false };
+  const session = { proc, target, stderr: [], sender, stopping: false, streamUrl, queue: [], writing: false, dropped: 0 };
   encoders.set(target, session);
   proc.stderr.on('data', (buf) => {
     const text = String(buf);
     session.stderr.push(text);
     if (session.stderr.length > 60) session.stderr.shift();
-    if (sender && !sender.isDestroyed()) {
-      sender.send('app:log', { kind: 'encoder', text: text.trim().slice(0, 400) });
+    const redacted = redactStreamText(text, streamUrl);
+    if (!/Failed to update header with correct (duration|filesize)/i.test(redacted)) {
+      if (sender && !sender.isDestroyed()) {
+        sender.send('app:log', { kind: 'encoder', text: redacted.trim().slice(0, 400) });
+      }
+    }
+    // Si ffmpeg reporta un error de conexión/publicación, abortar enseguida en
+    // vez de esperar al timeout de 1,5 s.
+    if (/error/i.test(redacted)) {
+      try {
+        proc.kill();
+      } catch {
+        /* ya termino */
+      }
     }
   });
   proc.on('error', (err) => {
@@ -674,11 +768,41 @@ function startEncoder(opts, sender) {
     }
   });
   proc.on('close', (code) => {
+    session.queue.length = 0;
     if (encoders.get(target) === session) encoders.delete(target);
     if (!session.stopping && sender && !sender.isDestroyed()) {
       sender.send('encoder:exit', { target, code: typeof code === 'number' ? code : -1 });
     }
   });
+
+  // Espera breve a que ffmpeg confirme la conexion. Si sale enseguida (host
+  // inexistente, clave invalida, TLS fallido), se informa como error en vez de
+  // marcar "en el aire" y reintentar.
+  if (target === 'stream') {
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, 1500);
+      proc.once('exit', finish);
+      proc.once('error', finish);
+    });
+    if (proc.exitCode !== null) {
+      try {
+        proc.kill();
+      } catch {
+        /* ya termino */
+      }
+      if (encoders.get(target) === session) encoders.delete(target);
+      const detail = redactStreamText(session.stderr.join(' '), streamUrl).trim().slice(-240);
+      return { ok: false, error: classifyStreamError(detail, streamUrl) };
+    }
+  }
+
   return { ok: true, path: bin, encoder: pickVideoEncoder(opts.videoEncoder) };
 }
 
@@ -686,17 +810,54 @@ ipcMain.handle('encoder:probe', () => probeFfmpeg());
 
 ipcMain.handle('encoder:start', async (event, opts) => {
   await probeFfmpeg();
-  return startEncoder(opts, event.sender);
+  return await startEncoder(opts, event.sender);
 });
+
+function flushEncoderQueue(session) {
+  if (!session || session.stopping || session.writing) return;
+  while (session.queue.length > 0) {
+    const buf = session.queue.shift();
+    let ok = true;
+    try {
+      ok = session.proc.stdin.write(buf);
+    } catch {
+      /* process already closed */
+      return;
+    }
+    if (!ok) {
+      session.writing = true;
+      session.proc.stdin.once('drain', () => {
+        session.writing = false;
+        flushEncoderQueue(session);
+      });
+      return;
+    }
+  }
+}
 
 ipcMain.on('encoder:write', (_event, target, chunk) => {
   const session = encoders.get(target);
-  if (!session) return;
-  try {
-    session.proc.stdin.write(Buffer.from(chunk));
-  } catch {
-    /* process already closed */
+  if (!session || session.stopping) return;
+  // Evita crecer sin limite si ffmpeg no consume tan rapido como llega.
+  if (session.queue.length > 50) {
+    session.queue.shift();
+    session.dropped += 1;
+    if (session.dropped === 1 || session.dropped % 50 === 0) {
+      if (session.sender && !session.sender.isDestroyed()) {
+        session.sender.send('app:log', {
+          kind: 'warn',
+          text: `ffmpeg no consume a tiempo: se descartaron ${session.dropped} chunks`,
+        });
+      }
+    }
   }
+  try {
+    session.queue.push(Buffer.from(chunk));
+  } catch {
+    /* chunk invalido */
+    return;
+  }
+  flushEncoderQueue(session);
 });
 
 ipcMain.handle('encoder:stop', async (_event, target) => {
@@ -704,16 +865,24 @@ ipcMain.handle('encoder:stop', async (_event, target) => {
   if (!session) return { ok: false, code: null, stderr: '' };
   session.stopping = true;
   encoders.delete(target);
-  const stderr = session.stderr.join('');
+  const stderr = redactStreamText(session.stderr.join(''), session.streamUrl);
   await new Promise((resolve) => {
     let done = false;
     const finish = () => {
       if (done) return;
       done = true;
+      clearTimeout(timer);
       resolve();
     };
+    const timer = setTimeout(() => {
+      try {
+        session.proc.kill();
+      } catch {
+        /* ya termino */
+      }
+      finish();
+    }, 8000);
     session.proc.once('close', finish);
-    setTimeout(finish, 8000);
     try {
       session.proc.stdin.end();
     } catch {
@@ -733,6 +902,58 @@ if (isSmoke) {
       session.proc.kill();
     } catch {
       /* ya termino */
+    }
+    return { ok: true };
+  });
+
+  // Listener RTMP local para probar una publicacion real y su caida a mitad.
+  const smokeListeners = new Map();
+  ipcMain.handle('stream:smokeListen', async (_event, port) => {
+    const p = Number(port) || 19499;
+    if (smokeListeners.has(p)) return { ok: true, port: p };
+    const out = path.join(os.tmpdir(), `atelier-smoke-rtmp-${p}.flv`);
+    try {
+      fs.rmSync(out, { force: true });
+    } catch {
+      /* ignore */
+    }
+    const proc = spawn(
+      ffmpegBin(),
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-y',
+        '-listen',
+        '1',
+        '-i',
+        `rtmp://127.0.0.1:${p}/live/t`,
+        '-c',
+        'copy',
+        '-f',
+        'flv',
+        out,
+      ],
+      { windowsHide: true, stdio: 'ignore' },
+    );
+    smokeListeners.set(p, proc);
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    if (proc.exitCode !== null) {
+      smokeListeners.delete(p);
+      return { ok: false, error: 'listener no arrancó' };
+    }
+    return { ok: true, port: p };
+  });
+  ipcMain.handle('stream:smokeListenerStop', async (_event, port) => {
+    const p = Number(port) || 19499;
+    const proc = smokeListeners.get(p);
+    if (proc) {
+      try {
+        proc.kill();
+      } catch {
+        /* ignore */
+      }
+      smokeListeners.delete(p);
     }
     return { ok: true };
   });
@@ -836,6 +1057,13 @@ function ensurePhoneService() {
         }
         phoneService = new PhoneService({
           identity,
+          // Cuenta abierta en esta PC. Se consulta al arrancar el servidor y no
+          // se copia: si el operador entra o sale después, `account:login` y
+          // `account:logout` reinician el servicio para que el relay lo sepa.
+          account: {
+            id: () => (accountService ? accountService.relaySession().accountId : ''),
+            token: () => (accountService ? accountService.relaySession().accessToken : ''),
+          },
           loadConfig: loadPhoneConfig,
           saveConfig: savePhoneConfig,
           host: phoneHost,
@@ -1017,6 +1245,201 @@ ipcMain.handle('config:save', async (_event, data) => {
     return { ok: true };
   } catch (err) {
     return { ok: false, error: String(err) };
+  }
+});
+
+/*
+ * Copias de proyecto: un archivo JSON con escenas, fuentes, parrilla y ajustes.
+ * El autoguardado sigue en config:save; esto es para transportar o versionar la
+ * producción, no para reemplazarlo.
+ */
+ipcMain.handle('project:save', async (_event, payload) => {
+  if (!payload || typeof payload !== 'object') return { ok: false, error: 'Proyecto inválido' };
+  const stamp = new Date().toISOString().slice(0, 10);
+  const result = await dialog.showSaveDialog(mainWindow, {
+    title: 'Guardar proyecto ATELIER',
+    defaultPath: path.join(app.getPath('documents'), `atelier-${stamp}.atelier.json`),
+    filters: [
+      { name: 'Proyecto ATELIER', extensions: ['json'] },
+      { name: 'Todos', extensions: ['*'] },
+    ],
+  });
+  if (result.canceled || !result.filePath) return { ok: false, canceled: true };
+  try {
+    fs.writeFileSync(
+      result.filePath,
+      JSON.stringify({ format: 'atelier-project', version: 1, savedAt: new Date().toISOString(), data: payload }, null, 2),
+      'utf8',
+    );
+    return { ok: true, path: result.filePath };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+});
+
+ipcMain.handle('project:open', async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: 'Abrir proyecto ATELIER',
+    properties: ['openFile'],
+    filters: [
+      { name: 'Proyecto ATELIER', extensions: ['json'] },
+      { name: 'Todos', extensions: ['*'] },
+    ],
+  });
+  if (result.canceled || !result.filePaths.length) return { ok: false, canceled: true };
+  const file = result.filePaths[0];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const data = parsed && parsed.format === 'atelier-project' ? parsed.data : parsed;
+    if (!data || !Array.isArray(data.scenes) || !data.scenes.length) {
+      return { ok: false, error: 'El archivo no tiene escenas de ATELIER' };
+    }
+    return { ok: true, path: file, data };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* Cuentas InfiniHon (OIDC + PKCE en el navegador del sistema)         */
+/* ------------------------------------------------------------------ */
+
+/*
+ * El acceso real solo existe si el equipo trae emisor y client_id nativo:
+ * `ATELIER_OIDC_ISSUER` y `ATELIER_OIDC_CLIENT_ID`. Sin eso este servicio
+ * informa `configured: false` y la pantalla mantiene el acceso de prueba, en
+ * vez de fingir un login contra endpoints inventados.
+ */
+let accountService = null;
+let accountServicePromise = null;
+
+const accountLog = (level, text) => {
+  const kind = level === 'error' ? 'error' : level === 'warn' ? 'warn' : 'info';
+  console.log(`[$account] ${text}`);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('app:log', { kind, text: `Cuenta: ${text}` });
+  }
+};
+
+function ensureAccountService() {
+  if (accountService) return Promise.resolve(accountService);
+  if (!accountServicePromise) {
+    accountServicePromise = import('./account/service.mjs')
+      .then(({ createAccountService }) => {
+        accountService = createAccountService({
+          dataDir: app.getPath('userData'),
+          openExternal: (url) => shell.openExternal(url),
+          // El renderer nunca ve los tokens; viven cifrados con DPAPI.
+          safeStorage: {
+            encrypt: (text) => safeStorage.encryptString(text).toString('base64'),
+            decrypt: (payload) => safeStorage.decryptString(Buffer.from(payload, 'base64')),
+          },
+          logger: accountLog,
+        });
+        return accountService;
+      })
+      .catch((err) => {
+        accountServicePromise = null;
+        accountLog('error', `no se pudo preparar el acceso: ${String((err && err.message) || err)}`);
+        throw err;
+      });
+  }
+  return accountServicePromise;
+}
+
+ipcMain.handle('account:status', async () => {
+  try {
+    return (await ensureAccountService()).status();
+  } catch (err) {
+    return {
+      configured: false,
+      signedIn: false,
+      profile: null,
+      error: String((err && err.message) || err),
+    };
+  }
+});
+
+/**
+ * Ajusta Field y el control remoto a la sesión de cuenta.
+ *
+ * Con teléfonos ya vinculados **no** se reinicia el servidor: se cambia la
+ * cuenta en caliente y solo se rehace el registro del relay. Reiniciar cortaría
+ * la señalización y el video de quien está en vivo. Si no hay teléfonos, se
+ * reinicia como antes para que el túnel salga con la sesión nueva. El
+ * interruptor de Ajustes decide si se abren solos cuando no están corriendo.
+ */
+async function refreshPhoneAccount() {
+  const session = accountService ? accountService.relaySession() : { accountId: '', accessToken: '' };
+  const signedIn = Boolean(session.accountId && session.accessToken);
+  let autoStart = true;
+  try {
+    const service = await ensurePhoneService();
+    // Ajustes → Atelier Field: si está apagado, no se abre nada por cuenta.
+    autoStart = service.config().autoStart !== false;
+    if (signedIn) {
+      if (service.server) {
+        if (service.hasLinkedPhones() || !autoStart) {
+          // Teléfonos en vivo o arranque automático apagado: nada de reiniciar.
+          service.updateAccount({ accountId: session.accountId, accountToken: session.accessToken });
+        } else {
+          await service.restart();
+        }
+      } else if (autoStart) {
+        // Con la cuenta abierta, Atelier Field arranca solo. Es lo que permite
+        // prender la cámara desde el teléfono sin estar delante de la PC.
+        await service.start();
+      }
+      if (autoStart && !remoteServer) {
+        const info = await startRemoteServer();
+        if (info?.error) phoneLog('warn', `Control remoto: ${info.error}`);
+      }
+    } else if (service.server && service.hasLinkedPhones()) {
+      // Cerrar sesión tampoco corta a los teléfonos que están en vivo: se les
+      // quita el camino por cuenta y la LAN sigue igual.
+      service.updateAccount({ accountId: '', accountToken: '' });
+    } else if (service.server) {
+      // Sin cuenta se cierra el camino por relay; la LAN sigue igual.
+      await service.restart();
+    }
+  } catch (err) {
+    phoneLog('warn', `Atelier Field: no se pudo reabrir el túnel con la cuenta (${String((err && err.message) || err)})`);
+  }
+  // El túnel del remoto se rehace siempre: el token pudo cambiar.
+  if (remoteBridge) {
+    remoteBridge.stop('sesión de cuenta actualizada');
+    remoteBridge = null;
+  }
+  await syncRemoteBridge();
+}
+
+ipcMain.handle('account:login', async () => {
+  try {
+    const result = await (await ensureAccountService()).login();
+    if (result?.ok) await refreshPhoneAccount();
+    return result;
+  } catch (err) {
+    return { ok: false, error: String((err && err.message) || err) };
+  }
+});
+
+ipcMain.handle('account:logout', async () => {
+  try {
+    const result = (await ensureAccountService()).logout();
+    await refreshPhoneAccount();
+    return result;
+  } catch (err) {
+    return { ok: false, error: String((err && err.message) || err) };
+  }
+});
+
+// Emisor y client_id nativo cargados desde Ajustes: quedan en la carpeta de
+// datos del usuario, que es lo único que existe en una PC instalada.
+ipcMain.handle('account:setConfig', async (_event, patch = {}) => {
+  try {
+    return (await ensureAccountService()).setConfig(patch && typeof patch === 'object' ? patch : {});
+  } catch (err) {
+    return { ok: false, error: String((err && err.message) || err) };
   }
 });
 
@@ -1216,6 +1639,90 @@ ipcMain.handle('desktop:select', async (_event, id) => {
 /* window                                                              */
 /* ------------------------------------------------------------------ */
 
+function createSplash() {
+  if (isSmoke) return;
+  splashCreatedAt = Date.now();
+  splashWindow = new BrowserWindow({
+    width: 560,
+    height: 300,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    movable: true,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    show: false,
+    center: true,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  splashWindow.loadFile(path.join(__dirname, 'splash.html'));
+  splashWindow.once('ready-to-show', () => {
+    if (!splashWindow || splashWindow.isDestroyed()) return;
+    splashWindow.show();
+    splashShownAt = Date.now();
+  });
+  splashWindow.on('closed', () => {
+    splashWindow = null;
+  });
+}
+
+function revealMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const show = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.show();
+    mainWindow.focus();
+  };
+  if (mainWindow.webContents.isLoadingMainFrame()) {
+    mainWindow.once('ready-to-show', show);
+  } else {
+    show();
+  }
+  dismissSplash();
+}
+
+function dismissSplash() {
+  const win = splashWindow;
+  if (!win || win.isDestroyed()) return;
+
+  // Si el renderer avisa antes de que la splash llegue a mostrarse, esperamos
+  // a que aparezca para contar el mínimo desde ese momento.
+  if (!splashShownAt) {
+    win.once('show', dismissSplash);
+    setTimeout(() => {
+      if (!splashShownAt && win === splashWindow && !win.isDestroyed()) {
+        win.destroy();
+        splashWindow = null;
+      }
+    }, 4000);
+    return;
+  }
+
+  const since = Math.max(splashCreatedAt, splashShownAt);
+  const wait = Math.max(0, SPLASH_MIN_MS - (Date.now() - since));
+  const fade = 240;
+  setTimeout(() => {
+    if (!win.isDestroyed()) {
+      // Fundido de salida: sin esto la ventana desaparece de golpe.
+      win.webContents.executeJavaScript("document.body.classList.add('closing')").catch(() => {});
+    }
+    setTimeout(() => {
+      if (!win.isDestroyed()) win.destroy();
+      if (splashWindow === win) splashWindow = null;
+    }, fade);
+  }, wait);
+}
+
+ipcMain.on('app:ready', () => {
+  if (appReady) return;
+  appReady = true;
+  revealMainWindow();
+});
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1480,
@@ -1223,7 +1730,7 @@ function createWindow() {
     minWidth: 1120,
     minHeight: 700,
     show: false,
-    backgroundColor: '#0b0d10',
+    backgroundColor: '#111512',
     title: 'ATELIER',
     // Icono de la ventana (barra de título y Alt+Tab en Windows). El del
     // ejecutable lo pone electron-builder desde build/icon.ico; en desarrollo
@@ -1246,7 +1753,16 @@ function createWindow() {
 
   Menu.setApplicationMenu(null);
 
-  mainWindow.once('ready-to-show', () => mainWindow.show());
+  if (isSmoke) mainWindow.once('ready-to-show', () => mainWindow.show());
+
+  // Si el renderer no avisa que montó (error de arranque), mostramos la app
+  // igual para no dejar la pantalla de carga colgada.
+  setTimeout(() => {
+    if (!appReady) {
+      appReady = true;
+      revealMainWindow();
+    }
+  }, 9000);
 
   if (isDev) {
     mainWindow.loadURL(devUrl);
@@ -1334,7 +1850,7 @@ function createWindow() {
           const step = (label) => console.log('[probe] ' + label);
           const api = window.__atelierSmoke || null;
           step(api ? 'api' : 'sin api');
-          const ads = { scanned: -1, playlist: false, onAir: false, painted: 0, cleared: null, brokenStart: null, brokenRecovered: null, brokenSeconds: null, sceneChangeOnAir: null, sceneChangeClean: null, streamStart: null, streamRetrying: null, streamStopped: null, streamBridge: null, streamBridgeStopped: null, remoteStart: null, remotePage: null, remoteAuth: null, remoteRecord: null, remoteState: null, remoteRecordStopped: null, phoneOffByDefault: null, phoneStart: null, phonePairing: null, phonePage: null, phoneLinked: null, phoneSource: null, phoneTally: null, phoneStopped: null };
+          const ads = { scanned: -1, playlist: false, onAir: false, painted: 0, cleared: null, brokenStart: null, brokenRecovered: null, brokenSeconds: null, sceneChangeOnAir: null, sceneChangeClean: null, streamStart: null, streamRetrying: null, streamStopped: null, streamMidDropListener: null, streamMidDropStart: null, streamMidDropRetrying: null, streamMidDropStopped: null, streamBridge: null, streamBridgeStopped: null, remoteStart: null, remotePage: null, remoteAuth: null, remoteRecord: null, remoteState: null, remoteRecordStopped: null, phoneOffByDefault: null, phoneStart: null, phonePairing: null, phonePage: null, phoneLinked: null, phoneSource: null, phoneTally: null, phoneStopped: null };
           if (api) {
             // Higiene: quita fuentes de pruebas anteriores que hayan quedado guardadas.
             for (const scene of api.getState().scenes) {
@@ -1418,19 +1934,42 @@ function createWindow() {
             await new Promise((resolve) => setTimeout(resolve, 400));
             step('scene');
 
-            // Si ffmpeg no puede conectar, la app debe reintentar sola y no colgarse.
+            // Sin servidor RTMP alcanzable, la transmision no debe marcarse en el aire.
             api.setStream({ url: 'rtmp://127.0.0.1:1/live', key: 'smoke' });
             step('stream-start');
             const streamStart = await api.engine.startStreaming();
             step('stream-started');
-            await new Promise((resolve) => setTimeout(resolve, 900));
-            await window.atelier.encoder.smokeKill('stream');
-            await new Promise((resolve) => setTimeout(resolve, 1500));
+            await new Promise((resolve) => setTimeout(resolve, 300));
             ads.streamStart = streamStart.ok;
             ads.streamRetrying = api.engine.isStreamRetrying();
             ads.streamStopped = !api.engine.streaming;
             step('stream-wait');
             api.engine.cancelStreamRetry();
+            api.setStream({ url: '', key: '' });
+
+            // Caída a mitad de transmisión: con un listener RTMP local se publica
+            // y, al matar ffmpeg, el motor debe pasar a «RECONECTANDO».
+            try {
+              const listen = await window.atelier.stream.smokeListen(19499);
+              ads.streamMidDropListener = !!listen?.ok;
+              if (listen?.ok) {
+                if (api.engine.streaming) await api.engine.stopStreaming();
+                api.engine.cancelStreamRetry();
+                api.setStream({ url: 'rtmp://127.0.0.1:19499/live', key: 'smoke' });
+                const midStart = await api.engine.startStreaming();
+                ads.streamMidDropStart = !!midStart?.ok && !!api.engine.streaming;
+                await new Promise((resolve) => setTimeout(resolve, 1500));
+                if (window.atelier.encoder.smokeKill) await window.atelier.encoder.smokeKill('stream');
+                await new Promise((resolve) => setTimeout(resolve, 2500));
+                ads.streamMidDropRetrying = !!api.engine.isStreamRetrying();
+                ads.streamMidDropStopped = !api.engine.streaming;
+                api.engine.cancelStreamRetry();
+                await window.atelier.stream.smokeListenerStop(19499);
+              }
+            } catch (err) {
+              ads.streamMidDropListener = false;
+              console.log('[smoke] mid-drop error', String(err).slice(0, 200));
+            }
             api.setStream({ url: '', key: '' });
 
             // Senal profesional: ffmpeg decodifica y sirve fMP4 local que el motor dibuja.
@@ -1528,26 +2067,34 @@ function createWindow() {
               });
               await new Promise((resolve) => setTimeout(resolve, 300));
               const status = await window.atelier.phone.status();
-              ads.phoneLinked = ads.phoneLinked && status.links.length === 1 && status.links[0].state === 'esperando';
-              const phoneSource = api.createSource('phone', {
-                name: 'SMOKE-PHONE',
-                phoneLinkId: status.links[0].id,
-                fit: 'contain',
-              });
-              api.addSource(sceneId, phoneSource);
-              await new Promise((resolve) => setTimeout(resolve, 1200));
-              // El tally solo debe afirmarse si el proceso principal encuentra
-              // el socket abierto y el enlace vigente.
-              window.atelier.phone.setTally({ entries: [{ linkId: status.links[0].id, onAir: true, scene: 'EN VIVO' }] });
-              await new Promise((resolve) => setTimeout(resolve, 300));
-              ads.phoneSource = await window.atelier.phone.status()
-                .then((next) => next.links.length === 1 && next.links[0].pgm.onAir === true)
-                .catch(() => false);
-              const revoke = await window.atelier.phone.revoke(status.links[0].id);
-              await new Promise((resolve) => setTimeout(resolve, 400));
-              const afterRevoke = await window.atelier.phone.status();
-              ads.phoneTally = !!revoke.ok && (afterRevoke.links.length === 0 || afterRevoke.links[0].pgm.onAir === false);
-              api.removeSource(sceneId, phoneSource.id);
+              // Si la vinculación no prosperó no hay enlace: se informa false y
+              // se sigue. Antes esto rompía la prueba entera y se perdía el
+              // estado de todo lo demás, que sí había funcionado.
+              const link = status.links[0];
+              // El enlace nace «esperando» y pasa a «vinculado» en cuanto llega
+              // el hello, así que lo que se comprueba es que siga vivo.
+              ads.phoneLinked = ads.phoneLinked && status.links.length === 1 && link.state !== 'desconectado';
+              if (link) {
+                const phoneSource = api.createSource('phone', {
+                  name: 'SMOKE-PHONE',
+                  phoneLinkId: link.id,
+                  fit: 'contain',
+                });
+                api.addSource(sceneId, phoneSource);
+                await new Promise((resolve) => setTimeout(resolve, 1200));
+                // El tally solo debe afirmarse si el proceso principal encuentra
+                // el socket abierto y el enlace vigente.
+                window.atelier.phone.setTally({ entries: [{ linkId: link.id, onAir: true, scene: 'EN VIVO' }] });
+                await new Promise((resolve) => setTimeout(resolve, 300));
+                ads.phoneSource = await window.atelier.phone.status()
+                  .then((next) => next.links.length === 1 && next.links[0].pgm.onAir === true)
+                  .catch(() => false);
+                const revoke = await window.atelier.phone.revoke(link.id);
+                await new Promise((resolve) => setTimeout(resolve, 400));
+                const afterRevoke = await window.atelier.phone.status();
+                ads.phoneTally = !!revoke.ok && (afterRevoke.links.length === 0 || afterRevoke.links[0].pgm.onAir === false);
+                api.removeSource(sceneId, phoneSource.id);
+              }
               try { socket.close(); } catch { /* ya cerrado */ }
             }
             await window.atelier.phone.stop();
@@ -1603,6 +2150,10 @@ function createWindow() {
             adTab = !!document.querySelector('.ads-panel');
           }
 
+          // Cuentas: comprueba el puente real (preload → IPC → servicio). Sin
+          // proveedor configurado el botón no aparece y queda el acceso de prueba.
+          const account = window.atelier && window.atelier.account ? await window.atelier.account.status() : null;
+
           let ffmpeg = 'sin puente';
           if (window.atelier) {
             const p = await window.atelier.encoder.probe();
@@ -1634,12 +2185,18 @@ function createWindow() {
             adTab,
             ffmpeg,
             codecs,
+            account: account
+              ? { configured: account.configured, signedIn: account.signedIn, error: account.error || null }
+              : null,
           });
         })()`;
         let state = '{}';
         try {
           state = await mainWindow.webContents.executeJavaScript(probe);
         } catch (err) {
+          // Un probe que se cae no es una prueba aprobada: no hay estado que
+          // leer, así que la corrida se informa como fallo.
+          sawError = true;
           console.log('[smoke] probe error', String((err && err.stack) || err).slice(0, 600));
         }
         console.log('[smoke] state', state);
@@ -1658,6 +2215,10 @@ function createWindow() {
 
   mainWindow.on('closed', () => {
     mainWindow = null;
+    if (splashWindow && !splashWindow.isDestroyed()) {
+      splashWindow.destroy();
+      splashWindow = null;
+    }
   });
 }
 
@@ -1712,7 +2273,24 @@ app.whenReady().then(async () => {
     }
   });
 
+  createSplash();
   createWindow();
+
+  // Con una sesión guardada, Field y el control remoto arrancan solos: es lo
+  // que permite activar cosas desde el teléfono en otra red sin tocar la PC.
+  // La prueba de humo verifica justamente que **no** se abran puertos al
+  // iniciar, así que ahí no se hace.
+  setTimeout(() => {
+    if (process.env.ATELIER_SMOKE === '1') return;
+    void (async () => {
+      try {
+        await ensureAccountService();
+        if (accountService?.relaySession?.().accountId) await refreshPhoneAccount();
+      } catch {
+        /* sin cuenta no hay nada que prender */
+      }
+    })();
+  }, 1500);
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();

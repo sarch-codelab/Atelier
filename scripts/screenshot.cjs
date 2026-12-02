@@ -54,7 +54,7 @@ app.whenReady().then(async () => {
     width: 1480,
     height: 920,
     show: true,
-    backgroundColor: '#0b0d10',
+    backgroundColor: '#111512',
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(root, 'electron', 'preload.cjs'),
@@ -65,7 +65,9 @@ app.whenReady().then(async () => {
   });
 
   await win.loadFile(path.join(root, 'dist', 'index.html'));
-  await sleep(2800);
+  await sleep(1200);
+  await click(win, `const skip = document.querySelector('.login-skip'); if (skip) skip.click();`);
+  await sleep(2200);
   await shoot(win, '01-estudio.png');
 
   await click(

@@ -136,6 +136,7 @@ test('el proveedor de ICE temporal de TURN se puede inyectar sin secretos', () =
 test('la configuración por defecto no abre el servicio ni inventa URLs', () => {
   const config = defaultPhoneConfig();
   assert.equal(config.enabled, false);
+  assert.equal(config.autoStart, true);
   assert.equal(config.publicSignalUrl, '');
   assert.equal(config.port, null);
   assert.equal(config.pairingTtlMinutes, 5);
@@ -149,6 +150,8 @@ test('la configuración por defecto no abre el servicio ni inventa URLs', () => 
     iceServers: [{ urls: 'ws://no' }],
   });
   assert.equal(stored.enabled, true);
+  assert.equal(stored.autoStart, true);
+  assert.equal(resolvePhoneConfig({ autoStart: false }).autoStart, false);
   assert.equal(stored.publicSignalUrl, 'wss://senales.example.com/signal');
   assert.equal(stored.pairingTtlMinutes, 30);
   assert.equal(stored.graceSeconds, 10);

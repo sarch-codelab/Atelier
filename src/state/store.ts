@@ -74,6 +74,8 @@ export function createSource(kind: SourceKind, patch: Partial<Source> = {}): Sou
     visible: true,
     muted: false,
     volume: 1,
+    solo: false,
+    key: { mode: 'none', color: '#00ff3c', tolerance: 0.3, softness: 0.12 },
     transform: fullFrame(),
     fit: 'contain',
     loop: true,
@@ -93,7 +95,7 @@ export function createSource(kind: SourceKind, patch: Partial<Source> = {}): Sou
     });
   }
   if (kind === 'color') {
-    Object.assign(base, { color: '#0b1622' });
+    Object.assign(base, { color: '#111512' });
   }
   if (kind === 'playlist') {
     Object.assign(base, { playlist: [], loop: true });
@@ -135,7 +137,7 @@ function seedScenes(): Scene[] {
     id: uid(),
     name: 'EN VIVO',
     sources: [
-      createSource('color', { name: 'Fondo estudio', color: '#0b1622' }),
+      createSource('color', { name: 'Fondo estudio', color: '#111512' }),
       createSource('text', {
         name: 'Marca',
         text: 'ATELIER',
@@ -217,6 +219,7 @@ export function defaultState(): AppState {
       bitrateKbps: PROFILES.legacy.bitrateKbps,
       showMultiview: true,
       monitorAudio: true,
+      masterVolume: 1,
       limiter: true,
       normalizeAudio: false,
       videoEncoder: 'auto',
@@ -227,6 +230,7 @@ export function defaultState(): AppState {
     rundownRunning: false,
     rundownIndex: 0,
     rundownRemaining: 0,
+    rundownStartAt: null,
     ads: {
       enabled: false,
       folder: '',
@@ -299,6 +303,13 @@ export function initState(loaded: Partial<AppState> | null, system?: { cpuCount:
       sources: (scene.sources || []).map((source) => ({
         ...createSource(source.kind),
         ...source,
+        // El fondo por defecto viejo era azul marino (#0b1622), ajeno a la
+        // paleta del sitio. Se migra al verde de la familia al cargar; solo ese
+        // valor exacto, para no tocar un color elegido a mano.
+        color:
+          source.kind === 'color' && /^#0b1622$/i.test(String(source.color || ''))
+            ? '#111512'
+            : source.color,
         transform: { ...fullFrame(), ...(source.transform || {}) },
       })),
     }));
@@ -343,7 +354,7 @@ export function initState(loaded: Partial<AppState> | null, system?: { cpuCount:
       };
     }
   }
-  state = { ...state, rundownRunning: false };
+  state = { ...state, rundownRunning: false, rundownStartAt: null };
   emit();
   schedulePersist();
 }
@@ -390,7 +401,7 @@ export function addScene(name?: string) {
   const scene: Scene = {
     id: uid(),
     name: name || `Escena ${state.scenes.length + 1}`,
-    sources: [createSource('color', { name: 'Fondo', color: '#0b1622' })],
+    sources: [createSource('color', { name: 'Fondo', color: '#111512' })],
   };
   setState({ scenes: [...state.scenes, scene], activeSceneId: scene.id, selectedSourceId: null });
   return scene.id;

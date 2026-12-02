@@ -46,21 +46,11 @@ export function decodeJwtPayload(token) {
 }
 
 /**
- * Valida un ID/access token JWT contra el JWKS del emisor.
+ * Valida un JWT contra el JWKS del emisor: firma, `iss`, `aud` y `exp`.
  *
- * Es lo que el relay (y la PC) deben usar: **no** basta leer el payload, porque
- * cualquiera puede fabricar un JSON con `sub` inventado y firmarlo con su clave.
- * Se comprueba firma, `iss`, `aud` y `exp`.
+ * Lee el payload, pero no se cree de él nada sin la firma, porque cualquiera
+ * puede fabricar un JSON con `sub` inventado y firmarlo con su clave.
  *
- * @param {object} options
- * @param {string} options.token JWT compacto.
- * @param {(kid:string) => Promise<object|null>} options.keyFor devuelve la
- *   clave pública (objeto JWK o KeyObject) para el `kid` del header.
- * @param {string} options.issuer Emisor esperado.
- * @param {string|string[]} options.audience Audiencia esperada.
- * @param {() => number} [options.now]
- */
-/**
  * Dos tokens, dos propósitos (no son intercambiables):
  *
  *  - **ID token**: dice *quién* es el usuario. `aud` = `client_id` del cliente
@@ -227,8 +217,16 @@ export function createNativeOidcClient({
     requireConfig();
     if (discovery) return discovery;
     const url = `${issuer.replace(/\/+$/, '')}/.well-known/openid-configuration`;
-    const response = await fetchImpl(url, { signal: AbortSignal.timeout?.(8000) });
-    if (!response.ok) throw new Error(`discovery falló (${response.status})`);
+    let response;
+    try {
+      response = await fetchImpl(url, { signal: AbortSignal.timeout?.(8000) });
+    } catch (error) {
+      // El mensaje de `fetch` ("fetch failed") no dice nada útil en pantalla:
+      // se nombra el emisor y se conserva el código real para diagnosticar.
+      const cause = error?.cause?.code || error?.cause?.message || error?.message || error;
+      throw new Error(`no se pudo contactar al proveedor en ${issuer} (${String(cause)})`);
+    }
+    if (!response.ok) throw new Error(`el emisor ${issuer} no publicó su configuración (${response.status})`);
     const doc = await response.json();
     for (const field of ['authorization_endpoint', 'token_endpoint', 'jwks_uri']) {
       if (typeof doc[field] !== 'string' || !doc[field]) {
@@ -395,7 +393,7 @@ export function createNativeOidcClient({
         }
         identity = { sub: verified.payload.sub, email: verified.payload.email, claims: verified.payload };
       }
-      return { ok: true, tokens, identity, discovery: doc };
+      return { ok: true, tokens, identity };
     } finally {
       if (callbackTimer) clearTimeout(callbackTimer);
       // Dos trampas de `close()`:

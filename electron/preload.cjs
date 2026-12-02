@@ -3,9 +3,22 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('atelier', {
   isDev: process.env.ATELIER_DEV === '1',
   smoke: process.env.ATELIER_SMOKE === '1',
+  app: {
+    ready: () => ipcRenderer.send('app:ready'),
+  },
   config: {
     load: () => ipcRenderer.invoke('config:load'),
     save: (data) => ipcRenderer.invoke('config:save', data),
+  },
+  account: {
+    status: () => ipcRenderer.invoke('account:status'),
+    login: () => ipcRenderer.invoke('account:login'),
+    logout: () => ipcRenderer.invoke('account:logout'),
+    setConfig: (patch) => ipcRenderer.invoke('account:setConfig', patch),
+  },
+  project: {
+    save: (data) => ipcRenderer.invoke('project:save', data),
+    open: () => ipcRenderer.invoke('project:open'),
   },
   dialog: {
     open: (options) => ipcRenderer.invoke('dialog:open', options),
@@ -40,7 +53,11 @@ contextBridge.exposeInMainWorld('atelier', {
     start: (opts) => ipcRenderer.invoke('stream:start', opts),
     stop: (id) => ipcRenderer.invoke('stream:stop', id),
     ...(process.env.ATELIER_SMOKE === '1'
-      ? { smokeCount: () => ipcRenderer.invoke('stream:count') }
+      ? {
+          smokeCount: () => ipcRenderer.invoke('stream:count'),
+          smokeListen: (port) => ipcRenderer.invoke('stream:smokeListen', port),
+          smokeListenerStop: (port) => ipcRenderer.invoke('stream:smokeListenerStop', port),
+        }
       : {}),
   },
   remote: {

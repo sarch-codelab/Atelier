@@ -1,4 +1,5 @@
 import type {
+  AccountStatus,
   AppState,
   DesktopSource,
   EncoderProbe,
@@ -24,9 +25,31 @@ declare global {
     atelier: {
       isDev: boolean;
       smoke?: boolean;
+      app: {
+        ready: () => void;
+      };
       config: {
         load: () => Promise<Partial<AppState> | null>;
         save: (data: Partial<AppState>) => Promise<{ ok: boolean; error?: string }>;
+      };
+      account: {
+        status: () => Promise<AccountStatus>;
+        login: () => Promise<{ ok: boolean; error?: string; status?: AccountStatus }>;
+        logout: () => Promise<{ ok: boolean; error?: string; status?: AccountStatus }>;
+        setConfig: (patch: {
+          issuer: string;
+          clientId: string;
+        }) => Promise<{ ok: boolean; error?: string; status?: AccountStatus }>;
+      };
+      project: {
+        save: (data: Partial<AppState>) => Promise<{ ok: boolean; canceled?: boolean; path?: string; error?: string }>;
+        open: () => Promise<{
+          ok: boolean;
+          canceled?: boolean;
+          path?: string;
+          data?: Partial<AppState>;
+          error?: string;
+        }>;
       };
       dialog: {
         open: (options?: {
@@ -140,6 +163,7 @@ declare global {
 }
 
 export type {
+  AccountStatus,
   AppState,
   DesktopSource,
   EncoderProbe,

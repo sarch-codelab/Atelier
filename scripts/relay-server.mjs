@@ -50,6 +50,7 @@ import path from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
 
 import { createIdentitySurface, readGateFlags } from '../relay/relay/identity.mjs';
+import { createAccountVerifier } from '../relay/account/tokens.mjs';
 
 const PROTOCOL = 1;
 const MAX_FRAME_BYTES = 256 * 1024;
@@ -369,6 +370,7 @@ const closeSocket = (ws, code, reason) => {
 };
 
 const detach = (ws) => {
+  forgetStudio(ws);
   const room = ws.atelierRoom ? rooms.get(ws.atelierRoom) : null;
   if (!room) return;
   const channel = ws.atelierChannel;
@@ -390,6 +392,76 @@ const detach = (ws) => {
   ws.atelierChannel = null;
 };
 
+/**
+ * Cuentas: qué Studio está en línea para cada cuenta.
+ *
+ * `accountId → { room, ws, name, at }`. La sala la fija el relay (sale de la
+ * identidad de la instalación); la cuenta sólo dice **a quién** hay que mandar
+ * el teléfono. Se borra al caerse el host: sin PC conectada no hay nada que
+ * ofrecer, y no se guarda nada en disco.
+ */
+const studiosByAccount = new Map();
+
+/** Emisor de las cuentas. Vacío = camino por cuenta apagado. */
+const ACCOUNT_ISSUER = String(process.env.ATELIER_ACCOUNT_ISSUER || value('account-issuer', '')).replace(/\/+$/, '');
+const ACCOUNT_AUDIENCE = String(process.env.ATELIER_ACCOUNT_AUDIENCE || value('account-audience', 'authenticated'));
+/** JWKS en línea (JSON) o ruta a un archivo con el JSON. Ausente = discovery. */
+const ACCOUNT_JWKS = String(process.env.ATELIER_ACCOUNT_JWKS || value('account-jwks', ''));
+/** URL pública del relay, para la respuesta de `/studios`. */
+const PUBLIC_RELAY_URL = String(process.env.ATELIER_PUBLIC_RELAY_URL || value('public-url', ''));
+
+const readAccountJwks = () => {
+  if (!ACCOUNT_JWKS) return null;
+  try {
+    return JSON.parse(ACCOUNT_JWKS);
+  } catch {
+    try {
+      return JSON.parse(fs.readFileSync(ACCOUNT_JWKS, 'utf8'));
+    } catch {
+      log('warn', 'cuentas: el JWKS configurado no se pudo leer');
+      return null;
+    }
+  }
+};
+
+const accountVerifier = createAccountVerifier({
+  issuer: ACCOUNT_ISSUER,
+  audience: ACCOUNT_AUDIENCE,
+  jwks: readAccountJwks(),
+  log,
+});
+
+if (accountVerifier.enabled) {
+  log(
+    'info',
+    `cuentas activas: ${accountVerifier.issuer} (audiencia ${accountVerifier.audience.join(', ') || '—'})`,
+  );
+}
+
+/** URL del relay que se le ofrece al teléfono (sin credenciales). */
+const relayUrlFor = (req) => {
+  if (PUBLIC_RELAY_URL) return PUBLIC_RELAY_URL;
+  const hostHeader = String(req.headers.host || '');
+  if (!hostHeader) return '';
+  return `${tlsCert && tlsKey ? 'wss' : 'ws'}://${hostHeader}/relay`;
+};
+
+/**
+ * Saca de la lista el host que se va. El Studio tiene dos hosts: el de las
+ * cámaras y el del control remoto, en salas distintas. La cuenta desaparece
+ * solo cuando no queda ninguno.
+ */
+const forgetStudio = (ws) => {
+  for (const [accountId, studio] of studiosByAccount) {
+    if (studio.ws === ws) studio.ws = null;
+    if (studio.remoteWs === ws) studio.remoteWs = null;
+    if (!studio.ws && !studio.remoteWs) {
+      studiosByAccount.delete(accountId);
+      log('info', `cuenta: Studio fuera de línea (sala ${studio.room})`);
+    }
+  }
+};
+
 const createServer = () => {
   const handler = (req, res) => {
     // Endpoint de salud para el balanceador/monitor.
@@ -404,7 +476,9 @@ const createServer = () => {
       req.url === '/turn' ||
       req.url?.startsWith('/turn?') ||
       req.url === '/atelier/ticket' ||
-      req.url?.startsWith('/atelier/ticket?')
+      req.url?.startsWith('/atelier/ticket?') ||
+      req.url === '/studios' ||
+      req.url?.startsWith('/studios?')
     ) {
       server.emit('relayHttp', req, res);
       return;
@@ -441,8 +515,61 @@ const turnCredentials = (installId) => {
   };
 };
 
-const handleHttp = (req, res) => {
+const handleHttp = async (req, res) => {
   const url = new URL(req.url || '/', 'http://127.0.0.1');
+
+  /**
+   * `GET /studios`: el teléfono pregunta, con el access token de su cuenta, si
+   * el Studio de esa cuenta está en línea y dónde entrar. Es lo que reemplaza
+   * el QR: la cuenta ya lo autoriza y el relay resuelve la sala.
+   *
+   * La sala **no** se elige acá: sale del host que presentó el mismo token al
+   * registrarse. Si el token no valida, no hay lista.
+   */
+  if (url.pathname === '/studios') {
+    res.setHeader('access-control-allow-origin', '*');
+    res.setHeader('access-control-allow-headers', 'authorization');
+    res.setHeader('cache-control', 'no-store');
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (!accountVerifier.enabled) {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'cuentas no configuradas' }));
+      return;
+    }
+    if (req.method !== 'GET') {
+      res.writeHead(405, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'método no permitido' }));
+      return;
+    }
+    const verified = await accountVerifier.verify(req.headers.authorization);
+    if (!verified.ok) {
+      log('warn', `consulta de studios rechazada (${verified.error})`);
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'cuenta no válida' }));
+      return;
+    }
+    const studio = studiosByAccount.get(verified.accountId);
+    const online = !!studio && studio.ws && studio.ws.readyState === WebSocket.OPEN;
+    const remoteOnline = !!studio && !!studio.remoteWs && studio.remoteWs.readyState === WebSocket.OPEN;
+    const room = studio ? studio.room : '';
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        ok: true,
+        online,
+        ws: online || remoteOnline ? relayUrlFor(req) : '',
+        room,
+        remoteOnline,
+        phones: online ? rooms.get(room)?.phones.size || 0 : 0,
+        account: { id: verified.accountId, email: verified.email || '' },
+      }),
+    );
+    return;
+  }
   if (url.pathname === '/turn') {
     // El token va en la cabecera, nunca en la URL (no queda en registros).
     const auth = authenticateHost(req.headers.authorization);
@@ -632,7 +759,7 @@ wss.on('connection', (ws, req) => {
     ws.atelierAlive = true;
   });
 
-  ws.on('message', (raw, isBinary) => {
+  ws.on('message', async (raw, isBinary) => {
     ws.atelierAlive = true;
     // Con compuerta: nada se procesa sin identidad. El mensaje se descarta o
     // se cierra el socket según la compuerta; nunca llega al resto.
@@ -707,6 +834,68 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
+    /* ---------------- teléfono: entrar con la cuenta ---------------- */
+    //
+    // Field manda `{v:1, type:'join', token}` con el access token de su cuenta.
+    // El relay lo verifica contra el emisor y lo manda a la sala del Studio de
+    // esa cuenta: es el camino sin QR. Después sigue el protocolo de siempre
+    // (`hello`), que atiende la PC.
+    //
+    // La sala **no** la pide el teléfono: sale del host que presentó el mismo
+    // token. Un `room` en el mensaje se ignora.
+    if (message.type === 'join') {
+      if (!accountVerifier.enabled) {
+        send(ws, {
+          v: PROTOCOL,
+          type: 'error',
+          code: 'accounts_off',
+          message: 'el relay no tiene cuentas configuradas',
+        });
+        closeSocket(ws, 1008, 'cuentas apagadas');
+        return;
+      }
+      const account = await accountVerifier.verify(String(message.token || ''));
+      if (!account.ok) {
+        log('warn', `join rechazado (${account.error})`);
+        send(ws, {
+          v: PROTOCOL,
+          type: 'error',
+          code: 'account_required',
+          message: 'tu sesión venció: volvé a entrar con tu cuenta',
+        });
+        closeSocket(ws, 4401, 'cuenta no válida');
+        return;
+      }
+      // `kind: 'remote'` entra a la sala de control de la misma instalación.
+      // Son dos salas separadas a propósito: el host de las cámaras y el del
+      // control remoto viven en conexiones distintas.
+      const kind = message.kind === 'remote' ? 'remote' : 'phone';
+      const studio = studiosByAccount.get(account.accountId);
+      const targetWs = kind === 'remote' ? studio?.remoteWs : studio?.ws;
+      const targetRoom = kind === 'remote' ? (studio?.room ? `${studio.room}~remote` : '') : studio?.room || '';
+      if (!studio || !targetWs || targetWs.readyState !== WebSocket.OPEN || !targetRoom) {
+        send(ws, {
+          v: PROTOCOL,
+          type: 'error',
+          code: kind === 'remote' ? 'remote_offline' : 'studio_offline',
+          message:
+            kind === 'remote'
+              ? 'el control remoto de la PC no está encendido'
+              : 'la PC no está conectada',
+        });
+        closeSocket(ws, 1013, 'host ausente');
+        return;
+      }
+      ws.atelierAccount = { accountId: account.accountId, studioId: targetRoom, verified: true, kind };
+      send(ws, {
+        v: PROTOCOL,
+        type: 'joined',
+        studio: { room: targetRoom, name: studio.name || '', kind },
+      });
+      log('info', `sala ${targetRoom}: teléfono entró con cuenta (${kind})`);
+      return;
+    }
+
     /* ---------------- host: registro con token ---------------- */
     if (message.type === 'register') {
       // Un socket de cuentas no es un host: la autorización la dio el ticket,
@@ -753,7 +942,10 @@ wss.on('connection', (ws, req) => {
 
       // La sala es de la instalación: dos noticieros nunca comparten sala y un
       // host no puede meterse en la de otro.
-      const roomId = auth.installId;
+      // El control remoto usa una sala aparte para no chocar con el host de
+      // las cámaras: los dos salen de la misma instalación, pero son dos
+      // conexiones y dos hosts.
+      const roomId = message.remote === true ? `${auth.installId}~remote` : auth.installId;
       const room = rooms.get(roomId) || {
         host: null,
         phones: new Map(),
@@ -776,6 +968,34 @@ wss.on('connection', (ws, req) => {
       clearTimeout(helloTimer);
       send(ws, { v: PROTOCOL, type: 'registered', role, room: roomId, dev: auth.dev === true });
       log('info', `sala ${roomId}: host conectado${auth.dev ? ' (modo desarrollo)' : ''}`);
+      // Cuenta del operador: el Studio presenta su access token y el relay
+      // asocia esta sala a esa cuenta. Es lo que permite que el teléfono la
+      // encuentre sin QR. Un token vencido no tumba el host: el camino por QR
+      // sigue funcionando igual.
+      if (accountVerifier.enabled && message.accountToken) {
+        const account = await accountVerifier.verify(String(message.accountToken));
+        if (account.ok) {
+          const baseRoom = roomId.replace(/~remote$/, '');
+          const entry = studiosByAccount.get(account.accountId) || {
+            room: baseRoom,
+            ws: null,
+            remoteWs: null,
+            name: '',
+            at: Date.now(),
+          };
+          entry.room = baseRoom;
+          entry.at = Date.now();
+          const studioName = String(message.studioName || '').trim();
+          if (studioName) entry.name = studioName.slice(0, 60);
+          if (message.remote === true) entry.remoteWs = ws;
+          else entry.ws = ws;
+          studiosByAccount.set(account.accountId, entry);
+          log('info', `sala ${roomId}: asociada a una cuenta`);
+        } else {
+          log('warn', `token de cuenta rechazado (${account.error})`);
+          send(ws, { v: PROTOCOL, type: 'account-rejected', code: account.error || 'invalid' });
+        }
+      }
       return;
     }
 
@@ -841,6 +1061,16 @@ wss.on('connection', (ws, req) => {
         room.pending.set(ws.atelierChannel, []);
         clearTimeout(helloTimer);
         send(room.host, { v: PROTOCOL, type: 'phone-joined', channel: ws.atelierChannel });
+        // Si este canal entró con la cuenta, la PC lo sabe: puede aceptar el
+        // `hello` sin código, porque la cuenta ya la validó el relay.
+        if (ws.atelierAccount?.accountId) {
+          send(room.host, {
+            v: PROTOCOL,
+            type: 'phone-account',
+            channel: ws.atelierChannel,
+            accountId: ws.atelierAccount.accountId,
+          });
+        }
         log('info', `sala ${roomId}: ${ws.atelierChannel} entró (${room.phones.size} teléfono/s)`);
       }
       if (raw.length > MAX_FRAME_BYTES) {

@@ -92,6 +92,12 @@ export class PhoneService {
      * al servicio; sin ella el relay no puede autenticar la PC.
      */
     this.identity = options.identity || null;
+    /**
+     * Cuenta del operador, como funciones para que se consulte al arrancar y
+     * no quede pegada una sesión vieja: `{ id: () => sub, token: () => accessToken }`.
+     * Sin sesión devuelve vacío y todo sigue como antes (QR y código).
+     */
+    this.account = options.account || null;
     /** Credenciales TURN temporales pedidas al relay (sin secretos locales). */
     this.turnFetcher = null;
     this.loadConfig = options.loadConfig || (() => null);
@@ -110,6 +116,40 @@ export class PhoneService {
   /* ---------------------------------------------------------------- */
   /* configuración                                                     */
   /* ---------------------------------------------------------------- */
+
+  /** `sub` de la cuenta abierta en esta PC (vacío si no hay sesión). */
+  accountId() {
+    try {
+      return String(this.account?.id?.() || '').trim();
+    } catch {
+      return '';
+    }
+  }
+
+  /** Access token de la cuenta, solo para el relay (nunca sale al teléfono). */
+  accountToken() {
+    try {
+      return String(this.account?.token?.() || '').trim();
+    } catch {
+      return '';
+    }
+  }
+
+  /** Hay al menos un teléfono recordado (aunque esté reconectando). */
+  hasLinkedPhones() {
+    if (!this.server) return false;
+    return this.server.links.list().some((link) => !link.revoked);
+  }
+
+  /**
+   * Cambia la cuenta en caliente, sin reiniciar el servidor: un login o logout
+   * con teléfonos vinculados no debe cortar la señalización ni el video.
+   */
+  updateAccount({ accountId = '', accountToken = '' } = {}) {
+    if (!this.server) return { ok: false, error: 'Atelier Field no está iniciado' };
+    this.server.setAccount({ accountId, accountToken });
+    return { ok: true, info: this.info() };
+  }
 
   config() {
     const stored = this.initialConfig ?? (() => {
@@ -183,6 +223,9 @@ export class PhoneService {
         ? [normalizeAppUrl(config.appUrl), 'https://atelier-graphics.vercel.app']
         : ['https://atelier-graphics.vercel.app'],
       relaySecret: config.relaySecret,
+      // Con cuenta, un teléfono que el relay autenticó contra la misma cuenta
+      // entra sin código: es el camino sin QR.
+      accountId: this.accountId(),
       // Túnel saliente: lo que permite que un teléfono en 4G vincule sin abrir
       // puertos. Viene configurado de fábrica dentro del paquete.
       // Sin secreto en el paquete: la PC se identifica con su propia clave.
@@ -193,6 +236,9 @@ export class PhoneService {
             token: this.identity?.token?.() || '',
             room: config.relayRoom,
             secret: config.relayLegacySecret || '',
+            // El relay asocia esta sala a la cuenta para que el teléfono la
+            // encuentre solo. El token no va al teléfono ni al QR.
+            accountToken: this.accountToken(),
             onToken: (token, expiresAt) => this.identity?.setToken?.(token, expiresAt),
           }
         : null,

@@ -103,10 +103,10 @@ export function BroadcastModal({ onClose, onOpenSettings }: { onClose: () => voi
           </div>
 
           <label className="field">
-            <span>Servidor RTMP</span>
+            <span>Servidor RTMP o SRT</span>
             <input
               type="text"
-              placeholder="rtmp://servidor/app"
+              placeholder="rtmp://servidor/app · srt://host:9000"
               value={state.stream.url}
               disabled={live}
               onChange={(event) => setStream({ url: event.target.value })}
@@ -122,6 +122,11 @@ export function BroadcastModal({ onClose, onOpenSettings }: { onClose: () => voi
               onChange={(event) => setStream({ key: event.target.value })}
             />
           </label>
+
+          <p className="hint">
+            Para SRT pegá la dirección completa con su <span className="mono">streamid</span> y dejá la clave vacía: ese
+            destino viaja en MPEG-TS, no en FLV.
+          </p>
 
           <div className="broadcast-summary">
             <div>

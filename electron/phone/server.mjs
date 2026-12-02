@@ -120,6 +120,12 @@ export class PhoneSignalingServer {
     this.trustProxy = options.trustProxy === true;
     /** Host canónico para el chequeo de origen (lo usa el despliegue público). */
     this.publicHost = typeof options.publicHost === 'string' ? options.publicHost.trim() : '';
+    /**
+     * Cuenta de esta PC (`sub` de InfiniHon). Con cuenta, un teléfono que el
+     * relay autenticó contra la misma cuenta entra sin código: la cuenta ya
+     * lo autorizó y el QR deja de ser el único camino. Vacío = solo código.
+     */
+    this.accountId = typeof options.accountId === 'string' ? options.accountId.trim() : '';
     this.extraOrigins = new Set(
       (options.extraOrigins || []).map(safeOrigin).filter(Boolean),
     );
@@ -440,7 +446,10 @@ export class PhoneSignalingServer {
   originAllowed(req) {
     const origin = req.headers.origin;
     if (!origin) return true; // clientes nativos y pruebas
-    if (origin === 'null') return true; // file:// y WebViews locales
+    // La app empacada carga desde `file://` y Chromium manda ese origen tal
+    // cual (no `null`) en varias versiones. Sin esto, el propio panel de
+    // telefonos no podia vincularse consigo mismo en la version instalada.
+    if (origin === 'null' || origin === 'file://') return true; // file:// y WebViews locales
     const allowed = safeOrigin(origin);
     if (!allowed) return false;
     const self = safeOrigin(this.requestBase(req));
@@ -632,6 +641,43 @@ export class PhoneSignalingServer {
       resumed = true;
       this.logger('info', `${link.label}: reconectado por sesión`);
     } else {
+      // Camino de cuenta: el relay verificó el token y avisó por
+      // `phone-account`. Se acepta sin código **solo** si el canal lo autenticó
+      // el relay para esta misma cuenta; un teléfono que llegue directo por la
+      // LAN no tiene esa marca y sigue necesitando el código.
+      const verifiedAccount = String(conn.accountRef?.accountVerified || '').trim();
+      const byAccount =
+        !normalizeCode(hello.code) &&
+        !!verifiedAccount &&
+        !!this.accountId &&
+        verifiedAccount === this.accountId;
+      if (byAccount) {
+        const active = this.links
+          .list()
+          .filter((item) => !item.revoked && (item.ws || item.everConnected));
+        if (active.length >= this.maxLinks) {
+          this.send(conn, {
+            v: PROTOCOL_VERSION,
+            type: 'error',
+            code: 'capacity',
+            message: 'ATELIER ya tiene el número máximo de teléfonos',
+          });
+          close(conn.ws, CLOSE.CAPACITY, 'sin cupo');
+          return;
+        }
+        link = this.links.create({
+          label: hello.device?.name ? `Cuenta · ${hello.device.name}` : 'Cuenta',
+          peer: hello.device,
+          pairingCode: '',
+          room,
+        });
+        link.remote = true;
+        link.account = verifiedAccount;
+        this.logger(
+          'ok',
+          `Teléfono vinculado con la cuenta${hello.device?.name ? ` · ${hello.device.name}` : ''}`,
+        );
+      } else {
       const code = normalizeCode(hello.code);
       const connId = conn.id || 'sin-id';
       // Primero el límite por código y por conexión; después el registro de
@@ -699,6 +745,7 @@ export class PhoneSignalingServer {
         'ok',
         `Teléfono vinculado con el código ${maskCode(attempt.pairing.code)}${hello.device?.name ? ` · ${hello.device.name}` : ''}`,
       );
+      }
     }
 
     conn.linkId = link.id;
@@ -965,6 +1012,22 @@ export class PhoneSignalingServer {
    * Abre el túnel saliente hacia el relay. Es lo que permite que un teléfono
    * en 4G vincule sin abrir puertos. Si falla, la LAN sigue funcionando.
    */
+  /**
+   * Cambia la cuenta sin reiniciar el servidor.
+   *
+   * Se usa al iniciar o cerrar sesión con teléfonos ya vinculados: reiniciar
+   * para que el relay viera la cuenta nueva cortaría la señalización y el
+   * video de quien está en vivo. Acá solo cambia la marca que autoriza el
+   * `hello` sin código y se rehace el registro del túnel.
+   */
+  setAccount({ accountId = '', accountToken = '' } = {}) {
+    this.accountId = String(accountId || '').trim();
+    if (!this.relay) return this.bridgeStatus();
+    this.relay.accountToken = String(accountToken || '');
+    this.bridge?.setAccountToken?.(this.relay.accountToken);
+    return this.bridgeStatus();
+  }
+
   startBridge() {
     if (this.bridge || !this.relay) return this.bridgeStatus();
     this.bridge = createRelayBridge({
@@ -977,6 +1040,11 @@ export class PhoneSignalingServer {
       // El token de la instalación se persiste en la identidad; así el próximo
       // arranque no pide otro y no depende de que el relay esté disponible.
       onToken: (issued, expiresAt) => this.relay.identity?.setToken?.(issued, expiresAt),
+      // Cuenta del operador: el relay la valida y asocia la sala a ella, para
+      // que el teléfono encuentre esta PC sin QR. Sin sesión queda vacío.
+      // Función, no valor: el login puede cambiar la cuenta sin reiniciar.
+      accountToken: () => this.relay?.accountToken || '',
+      studioName: this.relay.studioName || '',
       onRemoteOpen: (remote) => this.attachRemote(remote),
     });
     this.bridge.start();
@@ -1016,6 +1084,9 @@ export class PhoneSignalingServer {
       connectedAt: this.now(),
       remote: true,
       channel: remote.channel || '',
+      // Se lee en vivo: el relay puede avisar la cuenta después de abrir el
+      // canal, y el `hello` llega justo después de ese aviso.
+      accountRef: remote,
       helloTimer: setTimeout(() => {
         if (!conn.hello) close(remote.ws, CLOSE.UNAUTHORIZED, 'sin hello');
       }, 10_000),

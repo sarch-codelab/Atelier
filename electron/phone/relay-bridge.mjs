@@ -114,6 +114,19 @@ export function createRelayBridge({
   onToken = () => {},
   /** Solo desarrollo: secreto compartido. En producción va vacío. */
   secret = '',
+  /**
+   * Access token de la cuenta del operador (InfiniHon). Con esto el relay
+   * asocia la sala a la cuenta y el teléfono la encuentra **sin QR**. Vacío =
+   * camino de siempre.
+   */
+  accountToken = '',
+  /** Nombre del estudio, solo para mostrarlo en el teléfono. */
+  studioName = '',
+  /**
+   * `true` para el túnel del control remoto. El relay lo manda a una sala
+   * aparte (`inst-…~remote`) para no chocar con el de las cámaras.
+   */
+  remote = false,
   room = '',
   onRemoteOpen = () => {},
   logger = () => {},
@@ -133,6 +146,23 @@ export function createRelayBridge({
   let assignedRoom = room || '';
   /** canal → { remote, socket } de los teléfonos conectados por el relay. */
   const remotes = new Map();
+  /** canal → cuenta, si el relay avisó **antes** de abrir el canal. */
+  const channelAccounts = new Map();
+
+  const accountTokenValue = () =>
+    String(typeof accountToken === 'function' ? accountToken() : accountToken) || '';
+  /** Última cuenta registrada: sirve para detectar un cambio real de sesión. */
+  let lastAccountToken = accountTokenValue();
+
+  /** Campos de cuenta para el `register`. Sin token, no se manda nada. */
+  const accountFields = () => {
+    const value = accountTokenValue();
+    if (!value) return {};
+    return { accountToken: value, studioName: studioName || undefined };
+  };
+
+  /** Campos extra del registro: la cuenta y, si toca, la sala de control. */
+  const registerFields = () => ({ ...(remote ? { remote: true } : {}), ...accountFields() });
 
   const setTimeoutFn = timers.setTimeout?.bind(timers) || setTimeout;
   const clearTimeoutFn = timers.clearTimeout?.bind(timers) || clearTimeout;
@@ -235,7 +265,11 @@ export function createRelayBridge({
       helloTimer: null,
       remote: true,
       channel,
+      // Lo pone el relay cuando el teléfono entró con la cuenta. La PC lo usa
+      // para aceptar el `hello` sin código.
+      accountVerified: channelAccounts.get(channel) || '',
     };
+    channelAccounts.delete(channel);
     remotes.set(channel, { remote, socket: ws });
     // El servidor arma el `conn` (su propio temporizador de hello, etc.).
     try {
@@ -274,6 +308,8 @@ export function createRelayBridge({
    */
   async function connect() {
     if (!running || socket) return snapshot();
+    // La cuenta pudo cambiar mientras el túnel estaba caído.
+    lastAccountToken = accountTokenValue();
     if (!url) {
       lastError = 'falta configuración del relay';
       logger('warn', 'Atelier Field: relay sin URL; se usa solo la LAN');
@@ -323,6 +359,7 @@ export function createRelayBridge({
               type: 'register',
               role: 'host',
               room: room || undefined,
+              ...registerFields(),
             }),
           );
           return;
@@ -371,6 +408,7 @@ export function createRelayBridge({
               challenge: message.nonce,
               signature: proof.signature,
               room: room || undefined,
+              ...registerFields(),
             }),
           );
         } catch (error) {
@@ -413,6 +451,20 @@ export function createRelayBridge({
       if (message.type === 'phone-joined') {
         const channel = String(message.channel || '').slice(0, 64);
         if (channel) openChannel(channel);
+        return;
+      }
+
+      if (message.type === 'phone-account') {
+        // El relay ya verificó el token de la cuenta para este canal. Se
+        // guarda en el remoto (si el canal ya existe) para que el servidor
+        // acepte el `hello` sin código.
+        const channel = String(message.channel || '').slice(0, 64);
+        const accountId = String(message.accountId || '').slice(0, 64);
+        if (!channel || !accountId) return;
+        const entry = remotes.get(channel);
+        if (entry) entry.remote.accountVerified = accountId;
+        else channelAccounts.set(channel, accountId);
+        logger('info', 'Atelier Field: teléfono con cuenta verificado por el relay');
         return;
       }
 
@@ -484,6 +536,35 @@ export function createRelayBridge({
   return {
     start,
     stop,
+    /**
+     * Cambia el token de cuenta y rehace el registro en el relay.
+     *
+     * Es lo que permite iniciar o cerrar sesión sin reiniciar el servidor de
+     * Field: los teléfonos de la LAN no se cortan y los remotos vuelven a
+     * entrar solos cuando el túnel reconecta.
+     */
+    setAccountToken(value) {
+      const next = String(value || '');
+      if (next === lastAccountToken) return snapshot();
+      accountToken = next;
+      lastAccountToken = next;
+      lastError = '';
+      if (!running) return snapshot();
+      try {
+        if (socket && socket.readyState !== WebSocket.CLOSED) {
+          // El cierre dispara el reintento con el token nuevo.
+          socket.close(1000, 'cuenta actualizada');
+        } else {
+          socket = null;
+          clearTimers();
+          attempt = 0;
+          void connect();
+        }
+      } catch {
+        /* el cierre del socket se encarga */
+      }
+      return snapshot();
+    },
     status: snapshot,
     /** Teléfonos remotos activos, por canal. */
     get remotes() {
