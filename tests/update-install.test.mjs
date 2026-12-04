@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { portableExecutable, replaceScript } from '../electron/update-install.cjs';
+import { isPortableBuild, portableExecutable, replaceScript } from '../electron/update-install.cjs';
 
 test('en el portable se reemplaza el .exe real, no el descomprimido en temp', () => {
   const env = { PORTABLE_EXECUTABLE_FILE: 'C:\\Users\\Sami\\Descargas\\ATELIER-1.3.0-portable.exe' };
@@ -26,6 +26,10 @@ test('el script mueve el archivo sobre la ruta actual y vuelve a abrir la app', 
   assert.match(script, /set "SRC=C:\\Users\\Sami\\Descargas\\ATELIER-1\.4\.0\.exe"/);
   assert.match(script, /set "DST=C:\\Users\\Sami\\Descargas\\ATELIER-1\.3\.0-portable\.exe"/);
   assert.match(script, /move \/y "%SRC%" "%DST%"/);
+  // Solo el build portable se reemplaza en el lugar: el instalador se abre.
+  assert.equal(isPortableBuild('C:\\Descargas\\ATELIER-1.4.0-portable.exe'), true);
+  assert.equal(isPortableBuild('C:\\Descargas\\ATELIER-1.4.0-setup.exe'), false);
+  assert.equal(isPortableBuild(''), false);
   // `timeout` no sirve con la entrada redirigida: la espera va con ping.
   assert.match(script, /ping -n 2 127\.0\.0\.1/);
   assert.doesNotMatch(script, /timeout \/t/);

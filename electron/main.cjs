@@ -1666,7 +1666,7 @@ const UPDATE_FEED_URL =
   'https://raw.githubusercontent.com/sarch-codelab/Atelier-Studio/main/updates/latest.json';
 
 const { compareVersions, parseUpdateFeed } = require('./update-feed.cjs');
-const { portableExecutable, replaceScript } = require('./update-install.cjs');
+const { portableExecutable, replaceScript, isPortableBuild } = require('./update-install.cjs');
 
 ipcMain.handle('update:check', async () => {
   const current = app.getVersion();
@@ -1828,6 +1828,10 @@ ipcMain.handle('update:install', async () => {
    * (`PORTABLE_EXECUTABLE_FILE`, no el descomprimido en temp): queda una sola
    * copia, en la misma carpeta y con el mismo nombre. El archivo está en uso
    * hasta que la app sale, así que lo hace un .cmd que espera y reintenta.
+   *
+   * Solo si lo publicado es un portable: si el feed ofrece el instalador, se
+   * abre como siempre, porque renombrarlo dejaría un instalador con el nombre
+   * del portable en lugar de la versión nueva.
    */
   const portable = String(process.env.PORTABLE_EXECUTABLE_FILE || '').trim();
   const target = portableExecutable(process.env, process.execPath);
@@ -1837,7 +1841,7 @@ ipcMain.handle('update:install', async () => {
     process.platform === 'win32' &&
     app.isPackaged &&
     Boolean(portable) &&
-    /\.exe$/i.test(file) &&
+    isPortableBuild(file) &&
     /\.exe$/i.test(target);
   if (canReplace) {
     try {

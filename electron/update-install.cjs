@@ -47,4 +47,12 @@ function replaceScript({ source, target }) {
   ].join('\r\n');
 }
 
-module.exports = { portableExecutable, replaceScript };
+/**
+ * El archivo publicado es el build portable: es el único que se reemplaza en
+ * el lugar. Si el feed ofrece el instalador, se abre en vez de renombrarlo.
+ */
+function isPortableBuild(fileName) {
+  return /-portable\.exe$/i.test(String(fileName || '').trim());
+}
+
+module.exports = { portableExecutable, replaceScript, isPortableBuild };

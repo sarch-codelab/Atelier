@@ -1,7 +1,7 @@
 {
-  "version": "1.3.0",
-  "notes": "Feed de actualizaciones de ATELIER: subí la versión y las notas. Poné en url la descarga directa del instalador (.exe) para que la app lo baje sola.",
-  "url": "",
-  "sha256": "",
-  "page": "https://github.com/sarch-codelab/Atelier-Studio/releases"
+  "version": "1.4.0",
+  "notes": "Actualizaciones desde la propia app: ATELIER verifica el sha256 del instalador y lo abre cuando lo pedís. En el portable reemplaza el .exe en su lugar, así no quedan dos copias. Mejoras en el motor de guionado y correcciones de estabilidad.",
+  "url": "https://github.com/sarch-codelab/Atelier-Studio/releases/download/v1.4.0/ATELIER-1.4.0-setup.exe",
+  "sha256": "574f55c46880531d30f4b512d8f7f395a95f4fbe887cc285845ac14814249852",
+  "page": "https://github.com/sarch-codelab/Atelier-Studio/releases/tag/v1.4.0"
 }

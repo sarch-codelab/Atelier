@@ -154,7 +154,7 @@ export function UpdateNotice() {
       {error && <p className="hint warn">{error}</p>}
       {phase === 'ready' && (
         <p className="hint">
-          sha256 verificado · al instalar reemplaza el ejecutable actual
+          sha256 verificado · se aplica la versión nueva
         </p>
       )}
       {!installable && info.url && (
