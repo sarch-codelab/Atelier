@@ -51,8 +51,12 @@ Con `ATELIER_ACCOUNT_ISSUER` vacío, `GET /studios` responde 404 y `join` cierra
 con 1008: la función queda apagada, no a medias.
 
 En Studio, el emisor de InfiniHon (`…supabase.co/auth/v1`, el mismo que usa
-Field) viene cargado de fábrica en Ajustes → Proyecto: solo hay que pegar el
-`client_id` que registre InfiniHon para la app nativa.
+Field) y el cliente público de Atelier vienen cargados de fábrica, así que
+«Ingresar con InfiniHon» aparece sin configurar nada. Lo único que falta del
+lado de InfiniHon es dar de alta el redirect loopback de la app nativa
+(`http://127.0.0.1:45871/callback`, el que muestra Ajustes → Proyecto) en ese
+cliente; si registran uno propio para escritorio, se pega su `client_id` en
+Ajustes y ese manda.
 
 ## 3. Qué se verifica, y de qué lado
 

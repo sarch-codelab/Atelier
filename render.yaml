@@ -1,7 +1,13 @@
-# Despliegue gratuito en Render para el relay de señalización de Atelier Phone.
+# Despliegue gratuito en Render para el relay de señalización de Atelier.
 # Conecta el repo en Render (Blueprint o Web Service): da un dominio fijo wss://.../relay.
 # Nota: el plan free de Render duerme tras 15 min sin tráfico (~30-50s al despertar)
 # y no abre puertos UDP para TURN (el video usa STUN gratuito P2P).
+#
+# Cuentas (Atelier Field / Studio «Ingresar con InfiniHon»)
+# -------------------------------------------------------
+# Sin ATELIER_ACCOUNT_ISSUER el relay responde 404 «cuentas no configuradas» en
+# GET /studios y el teléfono nunca encuentra la PC: las cuentas quedan apagadas
+# a propósito, nunca a medias. Con estas tres variables la función se enciende.
 services:
   - type: web
     name: atelier-relay
@@ -17,3 +23,14 @@ services:
         value: https://atelier-graphics.vercel.app
       - key: PHONE_RELAY_STATE
         value: /tmp/relay-state.json
+      # Emisor (`iss`) de los access tokens de InfiniHon (Supabase Auth).
+      # Es el mismo que ya usa Atelier Field; el JWKS se descubre solo.
+      - key: ATELIER_ACCOUNT_ISSUER
+        value: https://jcizfmpagprxyhvzuymx.supabase.co/auth/v1
+      # Audiencia del access token: el rol de Postgres de Supabase, no el client_id.
+      - key: ATELIER_ACCOUNT_AUDIENCE
+        value: authenticated
+      # URL pública que el relay entrega al teléfono. Detrás del proxy TLS de
+      # Render es obligatoria: el proceso solo ve http:// y no adivina el wss://.
+      - key: ATELIER_PUBLIC_RELAY_URL
+        value: wss://atelier-relay.onrender.com/relay

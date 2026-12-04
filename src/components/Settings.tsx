@@ -656,9 +656,9 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                 <div className="settings-card">
                   <h4>Acceso con InfiniHon</h4>
                   <p className="hint">
-                    Pegá el emisor y el client_id de la app nativa que registre InfiniHon. Quedan guardados en este
-                    equipo; sin los dos, la pantalla de acceso sigue usando el modo prueba. Cambiarlos cierra la sesión
-                    abierta.
+                    El emisor de InfiniHon y el cliente público de Atelier vienen cargados de fábrica. Si InfiniHon te
+                    da un client_id propio para la app de escritorio, pegalo acá: manda el que guardes y cambiarlo cierra
+                    la sesión abierta.
                   </p>
                   <div className="field-grid">
                     <label className="field field-wide">
@@ -689,7 +689,10 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                       Guardar acceso
                     </button>
                   </div>
-                  <p className="hint">Redirect a registrar en InfiniHon, exacto y sin barra final:</p>
+                  <p className="hint">
+                    Redirect a registrar en InfiniHon para este cliente, exacto y sin barra final. Si al entrar el
+                    navegador responde «invalid redirect_uri», es justamente esto lo que falta.
+                  </p>
                   <div className="row-actions">
                     <code className="mono">{account?.redirectUri || 'http://127.0.0.1:45871/callback'}</code>
                     <button className="btn btn-small" onClick={copyRedirect} disabled={!account?.redirectUri}>

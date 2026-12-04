@@ -16,7 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, test } from 'node:test';
 
-import { createAccountService } from '../electron/account/service.mjs';
+import { createAccountService, DEFAULT_CLIENT_ID } from '../electron/account/service.mjs';
 
 const REDIRECT = 'http://127.0.0.1:45871/callback';
 
@@ -67,22 +67,30 @@ afterEach(() => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('sin proveedor arranca en modo prueba y muestra el redirect a registrar', async () => {
+test('de fábrica ya queda listo para entrar con InfiniHon', () => {
   const account = service();
   const status = account.status();
 
-  assert.equal(status.configured, false);
-  // El emisor de InfiniHon (el mismo de Field) viene cargado de fábrica.
+  // Emisor y cliente público vienen cargados: el botón existe sin configurar nada.
+  assert.equal(status.configured, true);
   assert.equal(status.issuer, 'https://jcizfmpagprxyhvzuymx.supabase.co/auth/v1');
-  assert.equal(status.clientId, '');
+  assert.equal(status.clientId, DEFAULT_CLIENT_ID);
   assert.equal(status.signedIn, false);
   // El redirect es el mismo que el login va a mandar al proveedor.
   assert.equal(status.redirectUri, REDIRECT);
   assert.equal(fs.existsSync(configFile()), false, 'no debe escribir configuración sin datos');
+});
+
+test('si el proveedor no responde, el fallo nombra al emisor', async () => {
+  const account = service({
+    fetchImpl: async () => {
+      throw new Error('sin red');
+    },
+  });
 
   const login = await account.login();
   assert.equal(login.ok, false);
-  assert.match(login.error, /Ajustes/);
+  assert.match(login.error, /no se pudo contactar al proveedor/);
 });
 
 test('rechaza configuraciones incompletas o inválidas sin tocar el archivo', () => {
@@ -106,7 +114,8 @@ test('rechaza configuraciones incompletas o inválidas sin tocar el archivo', ()
   assert.match(empty.error, /Faltan/);
 
   assert.equal(fs.existsSync(configFile()), false);
-  assert.equal(account.status().configured, false);
+  // Un intento inválido no pisa el cliente de fábrica.
+  assert.equal(account.status().clientId, DEFAULT_CLIENT_ID);
 });
 
 test('acepta http solo en loopback, para pruebas locales', () => {
@@ -184,7 +193,7 @@ test('guardar los mismos datos no cierra una sesión válida', () => {
   assert.equal(fs.existsSync(sessionFile()), true);
 });
 
-test('borrar el acceso desde Ajustes elimina el archivo y vuelve al modo prueba', () => {
+test('borrar el acceso desde Ajustes elimina el archivo y vuelve al cliente de fábrica', () => {
   service().setConfig({ issuer: 'https://id.infinihon.test', clientId: 'atelier-studio' });
   writeSession();
 
@@ -192,7 +201,8 @@ test('borrar el acceso desde Ajustes elimina el archivo y vuelve al modo prueba'
   const cleared = account.setConfig({ issuer: '', clientId: '' });
 
   assert.equal(cleared.ok, true, cleared.error);
-  assert.equal(cleared.status?.configured, false);
+  assert.equal(cleared.status?.configured, true);
+  assert.equal(cleared.status?.clientId, DEFAULT_CLIENT_ID);
   assert.equal(cleared.status?.signedIn, false);
   assert.equal(fs.existsSync(configFile()), false);
   assert.equal(fs.existsSync(sessionFile()), false);
@@ -278,11 +288,12 @@ test('el entorno solo completa lo que la app no tiene guardado', () => {
   assert.equal(saved.status?.issuer, 'https://id.infinihon.test');
   assert.equal(saved.status?.clientId, 'atelier-studio');
 
-  // Sin variables ni archivo, no hay proveedor.
+  // Sin variables ni archivo manda el cliente de fábrica de Atelier.
   const clean = fs.mkdtempSync(path.join(os.tmpdir(), 'atelier-sin-env-'));
   try {
     const nowhere = service({ dataDir: clean });
-    assert.equal(nowhere.status().configured, false);
+    assert.equal(nowhere.status().configured, true);
+    assert.equal(nowhere.status().clientId, DEFAULT_CLIENT_ID);
   } finally {
     fs.rmSync(clean, { recursive: true, force: true });
   }

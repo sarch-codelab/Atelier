@@ -31,6 +31,15 @@ const SESSION_FORMAT = 'atelier-account';
  * de fábrica para que Ajustes solo necesite el client_id de la app nativa.
  */
 export const DEFAULT_ISSUER = 'https://jcizfmpagprxyhvzuymx.supabase.co/auth/v1';
+/**
+ * Cliente público que ya usa Atelier en la web (el mismo de Atelier Field).
+ *
+ * Viene de fábrica para que «Ingresar con InfiniHon» exista sin configurar
+ * nada: es un cliente público con PKCE, sin secreto que guardar. Lo que falta
+ * de su lado es dar de alta el redirect de la app nativa; si InfiniHon registra
+ * un cliente propio para escritorio, se pega en Ajustes y ese manda.
+ */
+export const DEFAULT_CLIENT_ID = '8bc4a7c5-5578-4c98-88d1-4554ab861836';
 /** Se renueva un minuto antes de que venza, para no viajar con un token al límite. */
 const REFRESH_MARGIN_MS = 60_000;
 /** Un fallo de red no cierra la sesión: se reintenta en este plazo. */
@@ -63,6 +72,8 @@ export function createAccountService({
   safeStorage = null,
   logger = () => {},
   env = process.env,
+  /** Solo para pruebas: evita salir a la red al leer el discovery del emisor. */
+  fetchImpl = globalThis.fetch,
 } = {}) {
   const configPath = dataDir ? path.join(dataDir, CONFIG_FILE) : '';
   const sessionPath = dataDir ? path.join(dataDir, SESSION_FILE) : '';
@@ -90,7 +101,8 @@ export function createAccountService({
     return {
       issuer:
         normalizeIssuer(stored.issuer) || normalizeIssuer(env.ATELIER_OIDC_ISSUER) || DEFAULT_ISSUER,
-      clientId: text(stored.clientId) || text(env.ATELIER_OIDC_CLIENT_ID),
+      clientId:
+        text(stored.clientId) || text(env.ATELIER_OIDC_CLIENT_ID) || DEFAULT_CLIENT_ID,
     };
   }
 
@@ -226,9 +238,9 @@ export function createAccountService({
   function persistConfig() {
     if (!configPath) return;
     try {
-      // El emisor de fábrica no hace falta guardarlo: lo único que se
-      // persiste es el client_id que cargó el operador.
-      if (!config.clientId) {
+      // La configuración de fábrica no hace falta guardarla: solo se persiste
+      // lo que el operador cambió a mano.
+      if (!config.clientId || (config.clientId === DEFAULT_CLIENT_ID && config.issuer === DEFAULT_ISSUER)) {
         fs.rmSync(configPath, { force: true });
         return;
       }
@@ -253,6 +265,7 @@ export function createAccountService({
           redirectPort,
           openExternal,
           logger,
+          fetchImpl,
         })
       : null;
   }
@@ -286,7 +299,7 @@ export function createAccountService({
 
     if (!issuer && !clientId) {
       // Se vuelve al emisor de fábrica: el operador solo borra lo que cargó.
-      config = { issuer: DEFAULT_ISSUER, clientId: '' };
+      config = { issuer: DEFAULT_ISSUER, clientId: DEFAULT_CLIENT_ID };
       persistConfig();
       session = null;
       persistSession();
