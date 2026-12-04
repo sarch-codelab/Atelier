@@ -2,6 +2,7 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
 import { LoginGate } from './components/LoginGate';
+import { UpdateNotice } from './components/UpdateNotice';
 import { engine } from './engine/engine';
 import {
   addSource,
@@ -45,6 +46,9 @@ async function boot() {
       <LoginGate>
         <App />
       </LoginGate>
+      {/* Fuera del acceso: el aviso tiene que verse también en la pantalla
+          de ingreso, cuando la PC recién se instala o la sesión venció. */}
+      <UpdateNotice />
     </React.StrictMode>,
   );
   // Avisa al proceso principal que la UI ya está montada para cerrar el splash.

@@ -2,5 +2,6 @@
   "version": "1.3.0",
   "notes": "Feed de actualizaciones de ATELIER: subí la versión y las notas. Poné en url la descarga directa del instalador (.exe) para que la app lo baje sola.",
   "url": "",
+  "sha256": "",
   "page": "https://github.com/sarch-codelab/Atelier-Studio/releases"
 }

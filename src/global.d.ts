@@ -80,7 +80,9 @@ declare global {
         write: (target: 'record' | 'stream', chunk: ArrayBuffer) => void;
         stop: (target: 'record' | 'stream') => Promise<{ ok: boolean; code: number | null; stderr: string }>;
         abort: (target: 'record' | 'stream') => Promise<{ ok: boolean }>;
-        onExit: (handler: (payload: { target: 'record' | 'stream'; code: number }) => void) => () => void;
+        onExit: (
+          handler: (payload: { target: 'record' | 'stream'; code: number; detail?: string }) => void,
+        ) => () => void;
         smokeKill?: (target: 'record' | 'stream') => Promise<{ ok: boolean }>;
       };
       asrun: {
@@ -147,6 +149,30 @@ declare global {
         onClosed: (handler: (payload: { linkId: string; reason: string }) => void) => () => void;
         onLink: (handler: (link: PhoneLink) => void) => () => void;
         onLinks: (handler: (links: PhoneLink[]) => void) => () => void;
+      };
+      update: {
+        check: () => Promise<{
+          ok: boolean;
+          current: string;
+          latest?: string;
+          notes?: string;
+          url?: string;
+          page?: string;
+          sha256?: string;
+          available?: boolean;
+          error?: string;
+        }>;
+        open: (url: string) => Promise<{ ok: boolean }>;
+        notify: (payload: { version: string }) => Promise<{ ok: boolean; error?: string }>;
+        download: (payload: { url: string; version: string; sha256: string }) => Promise<{
+          ok: boolean;
+          path?: string;
+          bytes?: number;
+          sha256?: string;
+          error?: string;
+        }>;
+        install: () => Promise<{ ok: boolean; path?: string; replaced?: boolean; error?: string }>;
+        onProgress: (handler: (payload: { received: number; total: number }) => void) => () => void;
       };
       system: {
         info: () => Promise<SystemInfo>;

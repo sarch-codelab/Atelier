@@ -78,6 +78,8 @@ class StudioEngine {
   streamStartedAt = 0;
   recordPath: string | null = null;
   lastError: string | null = null;
+  /** Última línea de ffmpeg que explica por qué se cayó la transmisión. */
+  lastCutReason: string | null = null;
 
   private ctx: CanvasRenderingContext2D | null = null;
   private handles = new Map<string, Handle>();
@@ -1615,23 +1617,28 @@ class StudioEngine {
     api.onExit((payload) => this.handleEncoderExit(payload));
   }
 
-  private handleEncoderExit(payload: { target: 'record' | 'stream'; code: number }) {
+  private handleEncoderExit(payload: { target: 'record' | 'stream'; code: number; detail?: string }) {
+    // El proceso principal manda la última línea de ffmpeg: es lo que explica
+    // el corte en el registro (clave rechazada, red, etc.).
+    const detail = String(payload.detail || '').trim();
+    const why = detail ? `: ${detail}` : '';
     if (payload.target === 'record') {
       if (!this.recording) return;
       this.recording = false;
       const path = this.recordPath;
       this.recordPath = null;
       this.teardownRecorder();
-      addLog('error', `La grabación se interrumpió (ffmpeg ${payload.code}). Puede quedar truncada.`);
-      this.asrun('GRABACION', `interrumpida (ffmpeg ${payload.code})${path ? ` · ${path}` : ''}`);
+      addLog('error', `La grabación se interrumpió (ffmpeg ${payload.code})${why}. Puede quedar truncada.`);
+      this.asrun('GRABACION', `interrumpida (ffmpeg ${payload.code})${detail ? ` · ${detail}` : ''}${path ? ` · ${path}` : ''}`);
       return;
     }
     if (!this.streaming) return;
     this.streaming = false;
     this.stopStreamMonitor();
     this.teardownStreamer();
-    addLog('error', `Se cortó la transmisión (ffmpeg ${payload.code})`);
-    this.asrun('TRANSMISION', `corte inesperado (ffmpeg ${payload.code})`);
+    this.lastCutReason = detail || null;
+    addLog('error', `Se cortó la transmisión (ffmpeg ${payload.code})${why}`);
+    this.asrun('TRANSMISION', `corte inesperado (ffmpeg ${payload.code})${detail ? ` · ${detail}` : ''}`);
     this.scheduleStreamRetry();
   }
 
@@ -1929,6 +1936,7 @@ class StudioEngine {
     this.streaming = true;
     this.streamStartedAt = Date.now();
     this.lastError = null;
+    this.lastCutReason = null;
     this.retry.onSuccess();
     this.startStreamMonitor();
     addLog('ok', `Transmitiendo a ${rtmpUrl.replace(/\/[^/]+$/, '/•••')} (${format.codec.toUpperCase()})`);
@@ -1952,6 +1960,7 @@ class StudioEngine {
     });
     this.streamer = null;
     this.streaming = false;
+    this.lastCutReason = null;
     this.stopStreamMonitor();
     await new Promise((resolve) => setTimeout(resolve, 400));
     const result = await window.atelier.encoder.stop('stream');

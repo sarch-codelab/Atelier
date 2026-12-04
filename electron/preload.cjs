@@ -126,6 +126,18 @@ contextBridge.exposeInMainWorld('atelier', {
       return () => ipcRenderer.removeListener('phone:links', listener);
     },
   },
+  update: {
+    check: () => ipcRenderer.invoke('update:check'),
+    open: (url) => ipcRenderer.invoke('update:open', url),
+    notify: (payload) => ipcRenderer.invoke('update:notify', payload),
+    download: (payload) => ipcRenderer.invoke('update:download', payload),
+    install: () => ipcRenderer.invoke('update:install'),
+    onProgress: (handler) => {
+      const listener = (_event, payload) => handler(payload);
+      ipcRenderer.on('update:progress', listener);
+      return () => ipcRenderer.removeListener('update:progress', listener);
+    },
+  },
   system: {
     info: () => ipcRenderer.invoke('system:info'),
     stats: () => ipcRenderer.invoke('system:stats'),

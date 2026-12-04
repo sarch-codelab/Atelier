@@ -81,6 +81,12 @@ export function BroadcastModal({ onClose, onOpenSettings }: { onClose: () => voi
             </div>
           </div>
 
+          {!live && engine.lastCutReason && (
+            <p className="hint warn">
+              Por qué se cortó: <span className="mono">{engine.lastCutReason}</span>
+            </p>
+          )}
+
           {!probe ? (
             <p className="hint">Comprobando ffmpeg…</p>
           ) : !probe.available ? (

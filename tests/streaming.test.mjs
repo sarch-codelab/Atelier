@@ -17,7 +17,12 @@ import path from 'node:path';
 import { before, test } from 'node:test';
 
 import ffmpegStatic from 'ffmpeg-static';
-import { classifyStreamError, maskStreamUrl, redactStreamText } from '../electron/stream-errors.cjs';
+import {
+  classifyStreamError,
+  isFatalEncoderLine,
+  maskStreamUrl,
+  redactStreamText,
+} from '../electron/stream-errors.cjs';
 
 const FF = process.env.ATELIER_FFMPEG || ffmpegStatic || 'ffmpeg';
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'atelier-stream-test-'));
@@ -154,6 +159,33 @@ test('clasifica un I/O error como clave o URL incorrecta', () => {
     classifyStreamError('Error opening output rtmp://x/live/y: I/O error', 'rtmp://x/live/y'),
     'El servidor cerró la conexión al publicar (clave o URL incorrecta, o red inestable).',
   );
+});
+
+test('el filtro fatal no corta por avisos de decodificación o de cierre', () => {
+  const benignas = [
+    'Error while decoding stream #0:0: Invalid data found when processing input',
+    'Error while decoding MB 12 34, bytestream -7',
+    '[flv @ 0x1] Failed to update header with correct duration',
+    'Non-monotonous DTS in output stream 0:1',
+    '',
+  ];
+  for (const line of benignas) {
+    assert.equal(isFatalEncoderLine(line), false, `no debería cortar por: ${line}`);
+  }
+});
+
+test('el filtro fatal detecta cortes reales de conexión o escritura', () => {
+  const fatales = [
+    'av_interleaved_write_frame(): Broken pipe',
+    'Error opening output files: Error number -138 occurred',
+    'Error closing file: Error number -10054 occurred',
+    'Connection reset by peer',
+    'RTMP_Connect0, failed to connect socket: Connection refused',
+    'Error opening output rtmp://srv/canal/clave: Input/output error',
+  ];
+  for (const line of fatales) {
+    assert.equal(isFatalEncoderLine(line), true, `debería cortar por: ${line}`);
+  }
 });
 
 test('enmascara la clave en los mensajes de error', () => {

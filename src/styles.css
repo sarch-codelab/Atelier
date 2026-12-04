@@ -3565,3 +3565,52 @@ body.is-clean-feed .canvas {
   border-color: var(--accent);
   outline: none;
 }
+
+/* --- aviso de actualización --------------------------------------- */
+
+.update-toast {
+  position: fixed;
+  right: 16px;
+  bottom: 44px;
+  z-index: 70;
+  display: grid;
+  gap: 10px;
+  width: 320px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: linear-gradient(180deg, var(--panel-2, #182028), var(--panel, var(--bg)));
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
+}
+.update-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.update-head strong {
+  font-size: 12px;
+  letter-spacing: 0.04em;
+}
+.update-head .mono {
+  color: var(--accent);
+  font-size: 11px;
+}
+.update-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.update-progress {
+  height: 4px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--line) 70%, transparent);
+}
+.update-progress-bar {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.2s linear;
+}

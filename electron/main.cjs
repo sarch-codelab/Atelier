@@ -8,6 +8,7 @@ const {
   session,
   desktopCapturer,
   Menu,
+  Notification,
   shell,
   safeStorage,
 } = require('electron');
@@ -18,6 +19,8 @@ const http = require('node:http');
 const crypto = require('node:crypto');
 const { spawn, execFile, execFileSync } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
+const { Readable, Transform } = require('node:stream');
+const { pipeline } = require('node:stream/promises');
 
 const isDev = process.env.ATELIER_DEV === '1';
 const isSmoke = process.env.ATELIER_SMOKE === '1';
@@ -689,7 +692,12 @@ ipcMain.handle('recording:autoPath', async (_event, suggested) => {
   return target;
 });
 
-const { maskStreamUrl, redactStreamText, classifyStreamError } = require('./stream-errors.cjs');
+const {
+  maskStreamUrl,
+  redactStreamText,
+  classifyStreamError,
+  isFatalEncoderLine,
+} = require('./stream-errors.cjs');
 
 function buildEncoderArgs(opts) {
   const inputFormat = opts.inputFormat === 'matroska' ? 'matroska' : 'webm';
@@ -725,6 +733,16 @@ function buildEncoderArgs(opts) {
   return args;
 }
 
+/** Ultima linea util de stderr, sin la clave del destino ni ruido de cierre. */
+function lastEncoderLine(session) {
+  if (!session) return '';
+  const lines = redactStreamText(session.stderr.join(''), session.streamUrl)
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !/Failed to update header with correct (duration|filesize)/i.test(line));
+  return (lines[lines.length - 1] || '').slice(0, 300);
+}
+
 async function startEncoder(opts, sender) {
   const target = opts.target === 'stream' ? 'stream' : 'record';
   if (encoders.has(target)) return { ok: false, error: 'Esa salida de ffmpeg ya está activa' };
@@ -740,8 +758,40 @@ async function startEncoder(opts, sender) {
   } catch (err) {
     return { ok: false, error: String(err) };
   }
-  const session = { proc, target, stderr: [], sender, stopping: false, streamUrl, queue: [], writing: false, dropped: 0 };
+  const session = {
+    proc,
+    target,
+    stderr: [],
+    sender,
+    stopping: false,
+    streamUrl,
+    queue: [],
+    writing: false,
+    dropped: 0,
+    broken: false,
+  };
   encoders.set(target, session);
+  /*
+   * Si ffmpeg muere (caida de red, el servidor corta la publicacion, se cierra
+   * el proceso), su stdin se rompe y la escritura pendiente falla con
+   * "write EOF". Sin este listener, Node emite 'error' en un stream que nadie
+   * escucha y eso se vuelve una excepcion no capturada en el proceso principal:
+   * Electron mostraba "A JavaScript error occurred in the main process" y la
+   * transmision no llegaba a reconectar. Ahora se marca la sesion como rota y
+   * se avisa en el registro; el cierre normal sigue por 'encoder:exit'.
+   */
+  proc.stdin.on('error', (err) => {
+    session.broken = true;
+    session.queue.length = 0;
+    const message = String((err && err.message) || err);
+    const benign = /EOF|EPIPE|ERR_STREAM|closed|destroyed/i.test(message);
+    if (sender && !sender.isDestroyed()) {
+      sender.send('app:log', {
+        kind: benign ? 'warn' : 'error',
+        text: `ffmpeg dejó de recibir datos (${message.slice(0, 160)})`,
+      });
+    }
+  });
   proc.stderr.on('data', (buf) => {
     const text = String(buf);
     session.stderr.push(text);
@@ -752,9 +802,9 @@ async function startEncoder(opts, sender) {
         sender.send('app:log', { kind: 'encoder', text: redacted.trim().slice(0, 400) });
       }
     }
-    // Si ffmpeg reporta un error de conexión/publicación, abortar enseguida en
-    // vez de esperar al timeout de 1,5 s.
-    if (/error/i.test(redacted)) {
+    // Si ffmpeg reporta un fallo de conexión o de escritura, abortar enseguida
+    // en vez de esperar al timeout de 1,5 s.
+    if (isFatalEncoderLine(redacted)) {
       try {
         proc.kill();
       } catch {
@@ -768,10 +818,17 @@ async function startEncoder(opts, sender) {
     }
   });
   proc.on('close', (code) => {
+    session.broken = true;
     session.queue.length = 0;
     if (encoders.get(target) === session) encoders.delete(target);
     if (!session.stopping && sender && !sender.isDestroyed()) {
-      sender.send('encoder:exit', { target, code: typeof code === 'number' ? code : -1 });
+      // La última línea de ffmpeg viaja con el aviso para que el registro diga
+      // por qué se cayó, no solo el código de salida.
+      sender.send('encoder:exit', {
+        target,
+        code: typeof code === 'number' ? code : -1,
+        detail: lastEncoderLine(session),
+      });
     }
   });
 
@@ -814,19 +871,34 @@ ipcMain.handle('encoder:start', async (event, opts) => {
 });
 
 function flushEncoderQueue(session) {
-  if (!session || session.stopping || session.writing) return;
+  if (!session || session.stopping || session.writing || session.broken) return;
+  const stdin = session.proc.stdin;
+  // El proceso ya se fue y su tubería está cerrada: escribir acá es lo que
+  // producía el "write EOF" sin capturar.
+  if (!stdin || stdin.destroyed || !stdin.writable) {
+    session.broken = true;
+    session.queue.length = 0;
+    return;
+  }
   while (session.queue.length > 0) {
     const buf = session.queue.shift();
+    if (stdin.destroyed || !stdin.writable) {
+      session.broken = true;
+      session.queue.length = 0;
+      return;
+    }
     let ok = true;
     try {
-      ok = session.proc.stdin.write(buf);
+      ok = stdin.write(buf);
     } catch {
       /* process already closed */
+      session.broken = true;
+      session.queue.length = 0;
       return;
     }
     if (!ok) {
       session.writing = true;
-      session.proc.stdin.once('drain', () => {
+      stdin.once('drain', () => {
         session.writing = false;
         flushEncoderQueue(session);
       });
@@ -837,7 +909,7 @@ function flushEncoderQueue(session) {
 
 ipcMain.on('encoder:write', (_event, target, chunk) => {
   const session = encoders.get(target);
-  if (!session || session.stopping) return;
+  if (!session || session.stopping || session.broken) return;
   // Evita crecer sin limite si ffmpeg no consume tan rapido como llega.
   if (session.queue.length > 50) {
     session.queue.shift();
@@ -1579,6 +1651,220 @@ ipcMain.handle('asrun:append', async (_event, entry = {}) => {
 
 ipcMain.handle('asrun:path', () => asrunFile());
 
+/* ------------------------------------------------------------------ */
+/* aviso de actualizacion                                              */
+/* ------------------------------------------------------------------ */
+
+/*
+ * El aviso se publica como un JSON estático en el repo y se consulta por
+ * HTTPS: no hay servidor propio ni costo. Para avisar de una versión nueva
+ * alcanza con editar `updates/latest.json` desde la laptop y subirlo.
+ * `ATELIER_UPDATES_URL` permite apuntar a otro archivo (pruebas o espejo).
+ */
+const UPDATE_FEED_URL =
+  process.env.ATELIER_UPDATES_URL ||
+  'https://raw.githubusercontent.com/sarch-codelab/Atelier-Studio/main/updates/latest.json';
+
+const { compareVersions, parseUpdateFeed } = require('./update-feed.cjs');
+const { portableExecutable, replaceScript } = require('./update-install.cjs');
+
+ipcMain.handle('update:check', async () => {
+  const current = app.getVersion();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const response = await net.fetch(UPDATE_FEED_URL, { signal: controller.signal, cache: 'no-store' });
+    if (!response.ok) return { ok: false, current, error: `HTTP ${response.status}` };
+    const feed = parseUpdateFeed(await response.json());
+    if (!feed) return { ok: false, current, error: 'El aviso no trae una versión válida' };
+    return {
+      ok: true,
+      current,
+      latest: feed.version,
+      notes: feed.notes,
+      url: feed.url,
+      page: feed.page,
+      sha256: feed.sha256,
+      available: compareVersions(feed.version, current) > 0,
+    };
+  } catch (err) {
+    // Sin red o sin el archivo publicado no hay aviso: nunca bloquea el arranque.
+    return { ok: false, current, error: String((err && err.message) || err).slice(0, 200) };
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+ipcMain.handle('update:open', async (_event, url) => {
+  const target = String(url || '').trim();
+  if (!/^https?:\/\//i.test(target)) return { ok: false };
+  await shell.openExternal(target);
+  return { ok: true };
+});
+
+/*
+ * Aviso nativo: la app puede estar minimizada o tapada por otra ventana toda
+ * la jornada, así que además de la tarjeta se muestra una notificación de
+ * Windows. Se repite una sola vez por versión para no molestar.
+ */
+let lastNotifiedVersion = '';
+
+ipcMain.handle('update:notify', async (_event, payload = {}) => {
+  const version = String((payload && payload.version) || '').trim();
+  if (!version || version === lastNotifiedVersion) return { ok: false };
+  lastNotifiedVersion = version;
+  if (isSmoke) return { ok: false };
+  try {
+    const notice = new Notification({
+      title: 'ATELIER: actualización disponible',
+      body: `La versión ${version} ya se puede instalar.`,
+    });
+    notice.on('click', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+      }
+    });
+    notice.show();
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: String((err && err.message) || err).slice(0, 160) };
+  }
+});
+
+/*
+ * Descarga del instalador: la app lo baja sola a Descargas y muestra el
+ * progreso; el operador no entra a GitHub. Solo se aceptan https con
+ * extensión de instalador.
+ */
+let pendingUpdateFile = null;
+
+/** Huella del archivo descargado, para compararla con la publicada. */
+function sha256File(file) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(file);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(hash.digest('hex')));
+  });
+}
+
+function installerExtension(url) {
+  const match = String(url || '').match(/\.(exe|msi)(?:$|[?#])/i);
+  return match ? match[1].toLowerCase() : '';
+}
+
+ipcMain.handle('update:download', async (event, payload = {}) => {
+  const url = String((payload && payload.url) || '').trim();
+  const ext = installerExtension(url);
+  if (!/^https:\/\//i.test(url) || !ext) {
+    return { ok: false, error: 'La dirección de descarga no es un instalador https' };
+  }
+  const version = String((payload && payload.version) || '').trim().replace(/^v/i, '') || 'nueva';
+  const target = path.join(app.getPath('downloads'), `ATELIER-${version}.${ext}`);
+  // Sin huella publicada no se descarga ni se ofrece instalar.
+  const expected = String((payload && payload.sha256) || '').trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(expected)) {
+    return { ok: false, error: 'El aviso no trae una huella sha256 válida' };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10 * 60 * 1000);
+  try {
+    const response = await net.fetch(url, { signal: controller.signal, cache: 'no-store' });
+    if (!response.ok || !response.body) return { ok: false, error: `HTTP ${response.status}` };
+    const total = Number(response.headers.get('content-length')) || 0;
+    let received = 0;
+    let lastSent = 0;
+    /*
+     * `pipeline` propaga los errores de red o de disco como rechazo de la
+     * promesa. Con escrituras sueltas, un fallo del stream quedaba como un
+     * evento 'error' sin escuchar y tumbaba el proceso principal.
+     */
+    const counter = new Transform({
+      transform(chunk, _encoding, callback) {
+        received += chunk.length;
+        if (Date.now() - lastSent > 250) {
+          lastSent = Date.now();
+          if (event.sender && !event.sender.isDestroyed()) {
+            event.sender.send('update:progress', { received, total });
+          }
+        }
+        callback(null, chunk);
+      },
+    });
+    await pipeline(Readable.fromWeb(response.body), counter, fs.createWriteStream(target));
+    if (total && received !== total) {
+      fs.rmSync(target, { force: true });
+      return { ok: false, error: 'La descarga quedó incompleta' };
+    }
+    // La huella del feed se verifica antes de ofrecer "Instalar": si no
+    // coincide, el archivo se borra y no queda nada para ejecutar.
+    const actual = await sha256File(target);
+    if (actual !== expected) {
+      fs.rmSync(target, { force: true });
+      return { ok: false, error: 'El instalador no coincide con el sha256 publicado' };
+    }
+    pendingUpdateFile = target;
+    return { ok: true, path: target, bytes: received, sha256: actual };
+  } catch (err) {
+    try {
+      fs.rmSync(target, { force: true });
+    } catch {
+      /* nada que borrar */
+    }
+    return { ok: false, error: String((err && err.message) || err).slice(0, 200) };
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+ipcMain.handle('update:install', async () => {
+  const file = pendingUpdateFile;
+  if (!file || !fs.existsSync(file)) return { ok: false, error: 'No hay una actualización descargada' };
+  /*
+   * En el build portable se reemplaza el ejecutable que abrió el operador
+   * (`PORTABLE_EXECUTABLE_FILE`, no el descomprimido en temp): queda una sola
+   * copia, en la misma carpeta y con el mismo nombre. El archivo está en uso
+   * hasta que la app sale, así que lo hace un .cmd que espera y reintenta.
+   */
+  const portable = String(process.env.PORTABLE_EXECUTABLE_FILE || '').trim();
+  const target = portableExecutable(process.env, process.execPath);
+  // Solo el portable real se reemplaza en el lugar. En una instalación NSIS el
+  // ejecutable vive en Program Files: ahí corresponde abrir el instalador.
+  const canReplace =
+    process.platform === 'win32' &&
+    app.isPackaged &&
+    Boolean(portable) &&
+    /\.exe$/i.test(file) &&
+    /\.exe$/i.test(target);
+  if (canReplace) {
+    try {
+      const script = replaceScript({ source: file, target });
+      if (!script) return { ok: false, error: 'No se pudo preparar la actualización' };
+      const scriptPath = path.join(os.tmpdir(), `atelier-update-${Date.now()}.cmd`);
+      fs.writeFileSync(scriptPath, script, 'utf8');
+      spawn('cmd.exe', ['/c', scriptPath], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+      pendingUpdateFile = null;
+      // Se corta ffmpeg y los puertos antes de salir: si no, seguiría al aire.
+      stopSidecars();
+      setTimeout(() => app.exit(0), 600);
+      return { ok: true, path: target, replaced: true };
+    } catch (err) {
+      return { ok: false, error: String((err && err.message) || err).slice(0, 200) };
+    }
+  }
+  try {
+    await shell.openPath(file);
+    // Sin reemplazo automático (desarrollo u otro sistema) se abre el archivo.
+    setTimeout(() => app.quit(), 900);
+    return { ok: true, path: file, replaced: false };
+  } catch (err) {
+    return { ok: false, error: String((err && err.message) || err).slice(0, 200) };
+  }
+});
+
 ipcMain.handle('system:info', async () => {
   const cpus = os.cpus();
   return {
@@ -2297,7 +2583,12 @@ app.whenReady().then(async () => {
   });
 });
 
-app.on('window-all-closed', () => {
+/**
+ * Corta lo que quedaría vivo si la app se va de golpe: al actualizar se llama
+ * antes de `app.exit`, porque ese cierre no dispara 'window-all-closed' y
+ * ffmpeg seguiría publicando desde el proceso viejo.
+ */
+function stopSidecars() {
   if (phoneService) {
     phoneService.stop().catch(() => {});
     phoneService = null;
@@ -2306,7 +2597,7 @@ app.on('window-all-closed', () => {
     try {
       remoteServer.close();
     } catch {
-      /* ignore */
+      /* ya cerrado */
     }
     remoteServer = null;
   }
@@ -2315,9 +2606,13 @@ app.on('window-all-closed', () => {
     try {
       session.proc.kill();
     } catch {
-      /* ignore */
+      /* ya termino */
     }
   }
   encoders.clear();
+}
+
+app.on('window-all-closed', () => {
+  stopSidecars();
   app.quit();
 });
