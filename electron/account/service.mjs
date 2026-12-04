@@ -48,6 +48,8 @@ const REFRESH_RETRY_MS = 5 * 60_000;
 /** Mensajes para los fallos conocidos del flujo, sin jerga OAuth. */
 const LOGIN_ERRORS = {
   timeout: 'No volviste del navegador. Probá otra vez y completá el acceso.',
+  // Código estándar de OAuth para «la persona dijo que no» (RFC 6749 §4.1.2.1).
+  access_denied: 'Cancelaste el acceso con InfiniHon en el navegador.',
   state: 'La respuesta del proveedor no correspondía a este intento. Probá otra vez.',
   id_token: 'InfiniHon devolvió una identidad que no se pudo verificar.',
   token: 'InfiniHon no entregó un token válido.',
