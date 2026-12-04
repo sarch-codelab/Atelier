@@ -175,9 +175,10 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   };
 
   /*
-   * Acceso con InfiniHon: el emisor y el client_id nativo se guardan en este
-   * equipo porque una PC instalada no tiene variables de entorno. Cambiarlos
-   * cierra la sesión abierta (los tokens son de otro cliente).
+   * Acceso con InfiniHon: emisor y client_id ya vienen de fábrica; lo que se
+   * guarda acá es el reemplazo que cargue el operador, porque una PC instalada
+   * no tiene variables de entorno. Cambiarlos cierra la sesión abierta (los
+   * tokens son de otro cliente).
    */
   const saveAccountConfig = async () => {
     if (!window.atelier?.account?.setConfig) return;

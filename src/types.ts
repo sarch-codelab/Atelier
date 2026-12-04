@@ -19,7 +19,7 @@ export interface AccountProfile {
 }
 
 export interface AccountStatus {
-  /** Emisor y client_id nativo presentes: recién ahí se muestra el botón. */
+  /** Emisor y client_id resueltos (de fábrica o desde Ajustes): se muestra el botón. */
   configured: boolean;
   /** Lo cargado en Ajustes (o por entorno, en desarrollo). */
   issuer?: string;

@@ -1377,10 +1377,11 @@ ipcMain.handle('project:open', async () => {
 /* ------------------------------------------------------------------ */
 
 /*
- * El acceso real solo existe si el equipo trae emisor y client_id nativo:
- * `ATELIER_OIDC_ISSUER` y `ATELIER_OIDC_CLIENT_ID`. Sin eso este servicio
- * informa `configured: false` y la pantalla mantiene el acceso de prueba, en
- * vez de fingir un login contra endpoints inventados.
+ * Emisor y client_id vienen de fábrica (los de la app pública de Atelier) y
+ * el equipo puede reemplazarlos desde Ajustes: quedan en su carpeta de datos.
+ * `ATELIER_OIDC_ISSUER` / `ATELIER_OIDC_CLIENT_ID` siguen como atajo de
+ * desarrollo. Todo sale del discovery del emisor: no hay endpoints inventados,
+ * y los tokens no salen de este proceso.
  */
 let accountService = null;
 let accountServicePromise = null;

@@ -1,8 +1,10 @@
 # Redirect de vuelta para Atelier Studio (Electron, Windows)
 
-Estado: **comparación, sin decisión**. Ninguna opción se elige hasta probarla en
-staging, porque no hay staging todavía y el proveedor (Supabase OAuth Server)
-documenta redirects de **igualdad exacta**.
+Estado: **decidido y en uso**. Se eligió la opción B (loopback con puerto fijo
+`127.0.0.1:45871`) y ese redirect está registrado en el cliente OAuth «Atelier
+Graphics» del proyecto de InfiniHon, junto al de la web. Lo que sigue es el
+razonamiento que llevó a esa decisión y lo que documenta el proveedor (Supabase
+OAuth Server): redirects de **igualdad exacta**, sin comodines.
 
 El problema: el login ocurre en el **navegador del sistema** (RFC 8252 exige
 que sea externo, nunca un `BrowserWindow` embebido). Después de autenticar, el
